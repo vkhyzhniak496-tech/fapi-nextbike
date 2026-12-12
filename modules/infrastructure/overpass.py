@@ -60,27 +60,6 @@ def build_cycleways_query(bbox: str) -> str:
     out body geom;
     """
 
-
-def build_tram_tracks_query(bbox: str) -> str:
-    return f"""
-    [out:json][timeout:90][maxsize:536870912];
-    (
-      way["railway"="tram"]({bbox});
-    );
-    out body geom;
-    """
-
-
-def build_tram_platforms_query(bbox: str) -> str:
-    return f"""
-    [out:json][timeout:60][maxsize:268435456];
-    (
-      node["railway"="tram_stop"]({bbox});
-    );
-    out body;
-    """
-
-
 async def execute_overpass_query(
     query: str, client: httpx.AsyncClient, max_retries: int = 2
 ) -> List[Dict[str, Any]]:
@@ -290,19 +269,3 @@ async def sync_cycleways_task(custom_bbox: Optional[str] = None):
     logger.info(f"[INFRA_GIS] Zakończono trasy rowerowe. Zapisano/zaktualizowano łącznie: {total} segmentów.")
 
 
-async def sync_tram_tracks_task(bbox: Optional[str] = None):
-    clean_bbox = _sanitize_bbox(bbox)
-    logger.info(f"[INFRA_GIS] Synchronizacja torowisk dla BBOX: {clean_bbox} do PostGIS...")
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        elements = await execute_overpass_query(build_tram_tracks_query(clean_bbox), client)
-        added = await save_tram_tracks_to_postgis(elements)
-    logger.info(f"[INFRA_GIS] Zapisano torowisk do PostGIS: {added}")
-
-
-async def sync_tram_platforms_task(bbox: Optional[str] = None):
-    clean_bbox = _sanitize_bbox(bbox)
-    logger.info("[INFRA_GIS] Synchronizacja peronów tramwajowych do PostGIS...")
-    async with httpx.AsyncClient(timeout=90.0) as client:
-        elements = await execute_overpass_query(build_tram_platforms_query(clean_bbox), client)
-        added = await save_tram_platforms_to_postgis(elements)
-    logger.info(f"[INFRA_GIS] Zapisano peronów do PostGIS: {added}")

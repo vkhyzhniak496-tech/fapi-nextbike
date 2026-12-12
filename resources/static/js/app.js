@@ -61,7 +61,7 @@ function setupLayers(map) {
         },
     });
 
-    // B. Torowiska tramwajowe
+    // B. Torowiska tramwajowe (statyczne prędkości z infra_odcinek_toru; NULL = stary fiolet)
     map.addSource('tram-network', { type: 'geojson', data: '/network/tram' });
     map.addLayer({
         id: 'tram-tracks',
@@ -69,11 +69,46 @@ function setupLayers(map) {
         source: 'tram-network',
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
-            'line-color': '#3b0141',
-            'line-width': 2.5,
-            'line-opacity': 0.85,
+            'line-color': [
+                'case',
+                ['==', ['get', 'maxspeed_kmh'], null],
+                '#3b0141',
+                [
+                    'step',
+                    ['to-number', ['get', 'maxspeed_kmh']],
+                    '#ef4444',     // <= 20 km/h
+                    25, '#f97316', // 25–35 km/h
+                    40, '#eab308', // 40–45 km/h
+                    50, '#22c55e', // 50–55 km/h
+                    60, '#06b6d4'  // >= 60 km/h
+                ]
+            ],
+            'line-width': 2.8,
+            'line-opacity': 0.9,
         },
     });
+
+    // Podgląd prędkości i way_id po kliknięciu w odcinek torowiska
+    map.on('click', 'tram-tracks', (e) => {
+        const p = e.features[0].properties;
+        const hasSpeed = p.maxspeed_kmh !== null && p.maxspeed_kmh !== undefined && p.maxspeed_kmh !== 'null';
+        const speedText = hasSpeed
+            ? `<b>${p.maxspeed_kmh} km/h</b>`
+            : '<span style="color: #3b0141; font-weight: 600;">Brak danych (NULL)</span>';
+        const lenText = p.dlugosc_m ? `${p.dlugosc_m} m` : '–';
+
+        new maplibregl.Popup({ offset: 6 })
+            .setLngLat(e.lngLat)
+            .setHTML(`
+                <div class="popup-title">🛤️ Torowisko #${p.way_id}</div>
+                <div style="font-size: 13px; margin: 4px 0;">Prędkość OSM: ${speedText}</div>
+                <div style="font-size: 12px; color: #64748b;">Długość odcinka: <b>${lenText}</b></div>
+            `)
+            .addTo(map);
+    });
+
+    map.on('mouseenter', 'tram-tracks', () => { map.getCanvas().style.cursor = 'pointer'; });
+    map.on('mouseleave', 'tram-tracks', () => { map.getCanvas().style.cursor = ''; });
 
     // C. Perony tramwajowe
     map.addSource('tram-platforms', { type: 'geojson', data: '/network/tram/platforms' });
@@ -107,42 +142,7 @@ function setupLayers(map) {
         },
     });
 
-    // D. Telemetria tramwajów na żywo
-    map.addSource('tram-live-source', {
-        type: 'geojson',
-        data: { type: 'FeatureCollection', features: [] }
-    });
-    map.addLayer({
-        id: 'tram-live-layer',
-        type: 'circle',
-        source: 'tram-live-source',
-        paint: {
-            'circle-radius': 7,
-            'circle-color': '#9b59b6',
-            'circle-stroke-width': 2,
-            'circle-stroke-color': '#ffffff'
-        }
-    });
-    map.addLayer({
-        id: 'tram-live-labels',
-        type: 'symbol',
-        source: 'tram-live-source',
-        layout: {
-            'text-field': ['get', 'line'],
-            'text-size': 11,
-            'text-font': ['Open Sans Bold', 'Arial Unicode MS Bold'],
-            'text-offset': [0, -1.2],
-            'text-anchor': 'bottom',
-            'text-allow-overlap': true
-        },
-        paint: {
-            'text-color': '#1e293b',
-            'text-halo-color': '#ffffff',
-            'text-halo-width': 2.5
-        }
-    });
-
-    // E. Stacje Veturilo
+    // D. Stacje Veturilo (nietknięte)
     map.addSource('veturilo-stations', {
         type: 'geojson',
         data: { type: 'FeatureCollection', features: [] }
@@ -168,7 +168,6 @@ function setupLayers(map) {
         }
     });
 
-    // Obsługa kliknięcia w stację Veturilo
     map.on('click', 'stations-point', (e) => {
         const p = e.features[0].properties;
         new maplibregl.Popup({ offset: 8 })
@@ -200,20 +199,6 @@ async function fetchStations(map) {
     }
 }
 
-async function fetchLiveTrams(map) {
-    try {
-        const res = await fetch('/network/tram/live');
-        if (res.ok) {
-            const data = await res.json();
-            if (map && map.getSource('tram-live-source')) {
-                map.getSource('tram-live-source').setData(data);
-            }
-        }
-    } catch (err) {
-        console.warn("Błąd pobierania pozycji tramwajów:", err);
-    }
-}
-
 // --- 3. FILTRY I INTERAKCJA UI ---
 
 function updateCyclewaysFilter(map) {
@@ -240,9 +225,7 @@ function toggleTramTracks(map) {
     const tramLayers = [
         'tram-tracks',
         'tram-platforms-circle',
-        'tram-platforms-label',
-        'tram-live-layer',
-        'tram-live-labels'
+        'tram-platforms-label'
     ];
 
     tramLayers.forEach(id => {
@@ -294,7 +277,6 @@ document.addEventListener('DOMContentLoaded', () => {
         showUserLocation: true
     }), 'top-right');
 
-    // UI zdarzenia
     const toggleMobile = () => document.getElementById('legend')?.classList.toggle('active');
     document.getElementById('btn-toggle-filters')?.addEventListener('click', toggleMobile);
     document.getElementById('btn-close-legend')?.addEventListener('click', toggleMobile);
@@ -307,14 +289,8 @@ document.addEventListener('DOMContentLoaded', () => {
     map.on('load', async () => {
         setupLayers(map);
 
-        // Pierwsze pobranie danych i obsługa linku z Leaderboardu
         const initialStations = await fetchStations(map);
         handleUrlTarget(map, initialStations);
-
-        // Polling w tle: Veturilo co 30s, tramwaje co 10s
         setInterval(() => fetchStations(map), 30000);
-
-        await fetchLiveTrams(map);
-        setInterval(() => fetchLiveTrams(map), 10000);
     });
 });

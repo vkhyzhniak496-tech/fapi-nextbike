@@ -1,8 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime, time, timedelta
 import logging
-from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -14,13 +12,6 @@ from core.database import close_db_pool, get_pool, init_db_pool
 from modules.bikes.router import router as bikes_router
 from modules.bikes.worker import bike_history_poller_worker
 from modules.infrastructure.router import router as infra_router
-from modules.telemetry.router import (
-    router as telemetry_router)
-from modules.telemetry.worker import (
-    tram_analytics_cleaner_task,
-    tram_telemetry_poller_task,
-    tram_dwell_stats_refresher_task
-)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,16 +22,11 @@ logger = logging.getLogger("main")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 1. Start połączenia z bazą danych PostgreSQL / PostGIS
     logger.info("Łączenie z bazą PostgreSQL / PostGIS...")
     await init_db_pool()
 
-    # 2. Start workerów telemetrycznych, analitycznych, rowerowych i słownikowych
-    ingest_task = asyncio.create_task(tram_telemetry_poller_task())
-    cleaner_task = asyncio.create_task(tram_analytics_cleaner_task())
     bikes_task = asyncio.create_task(bike_history_poller_worker())
-    tram_stats_task = asyncio.create_task(tram_dwell_stats_refresher_task(interval_sec=300))
-    all_tasks = [ingest_task, cleaner_task, bikes_task, tram_stats_task]
+    all_tasks = [bikes_task]
 
     try:
         yield
@@ -59,16 +45,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Rejestracja routerów
+# Rejestracja aktywnych routerów
 app.include_router(bikes_router)
 app.include_router(infra_router)
-app.include_router(telemetry_router)
 
 # Zasoby statyczne
 app.mount("/static", StaticFiles(directory=RESOURCES_DIR / "static"), name="static")
 
-
-# --- Endpointy Główne & Widoki HTML ---
 
 @app.get("/health/check")
 async def health_check():
@@ -95,15 +78,6 @@ async def get_map_view():
     return HTMLResponse(html_file.read_text(encoding="utf-8"))
 
 
-@app.get("/analytics/tram", response_class=HTMLResponse)
-async def tram_analytics_page():
-    template_path = RESOURCES_DIR / "templates" / "tram_analytics.html"
-    if not template_path.exists():
-        raise HTTPException(status_code=404, detail="Brak pliku tram_analytics.html")
-    return HTMLResponse(template_path.read_text(encoding="utf-8"))
-
-
-# --- WIDOK LEADERBOARD ---
 @app.get("/analytics/leaderboard", response_class=HTMLResponse)
 @app.get("/leaderboard", response_class=HTMLResponse)
 async def leaderboard_page():

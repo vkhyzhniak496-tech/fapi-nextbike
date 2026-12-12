@@ -3,13 +3,8 @@ from typing import Optional
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Response
 from pydantic import BaseModel
 
-from config import DEFAULT_WARSAW_BBOX
 from core.database import get_pool
-from modules.infrastructure.overpass import (
-    sync_cycleways_task,
-    sync_tram_platforms_task,
-    sync_tram_tracks_task,
-)
+from modules.infrastructure.overpass import sync_cycleways_task
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +14,10 @@ router = APIRouter(prefix="/network", tags=["Infrastructure Network GIS"])
 class SyncCustomRequest(BaseModel):
     bbox: Optional[str] = None
 
+
+# ==============================================================================
+# 1. TRASY ROWEROWE
+# ==============================================================================
 
 @router.get("/safe-cycleways")
 async def get_safe_cycleways(response: Response) -> Response:
@@ -106,89 +105,82 @@ async def trigger_cycleways_sync(
     }
 
 
+# ==============================================================================
+# 2. TOROWISKA TRAMWAJOWE (infra_odcinek_toru — statyczne prędkości + NULL)
+# ==============================================================================
+
 @router.get("/tram")
 @router.get("/tram/tracks")
 async def get_tram_network(response: Response) -> Response:
-    """Zwraca sieć torowisk w formacie GeoJSON wygenerowaną bezpośrednio w PostGIS."""
+    """Zwraca sieć torowisk z infra_odcinek_toru w GeoJSON (zachowując NULL dla maxspeed_kmh)."""
     query = """
     SELECT json_build_object(
         'type', 'FeatureCollection',
-        'generator', 'postgis-tram-engine',
+        'generator', 'postgis-infra-odcinek-toru',
         'features', COALESCE(json_agg(
             json_build_object(
                 'type', 'Feature',
                 'id', way_id,
-                'properties', properties_json || jsonb_build_object(
-                    'length_m', length_m,
-                    'maxspeed', COALESCE((properties_json->>'maxspeed')::integer, 50)
+                'properties', json_build_object(
+                    'way_id', way_id,
+                    'maxspeed_kmh', maxspeed_kmh,
+                    'dlugosc_m', dlugosc_m,
+                    'is_oneway', is_oneway
                 ),
-                'geometry', ST_AsGeoJSON(geom)::json
+                'geometry', ST_AsGeoJSON(ST_Transform(geom_2180, 4326))::json
             )
         ), '[]'::json)
     )::text
-    FROM tram_edges;
+    FROM infra_odcinek_toru
+    WHERE geom_2180 IS NOT NULL;
     """
     pool = get_pool()
     async with pool.acquire() as conn:
         geojson_str = await conn.fetchval(query)
 
-    response.headers["Cache-Control"] = "public, max-age=3600"
-    return Response(content=geojson_str or '{"type":"FeatureCollection","features":[]}', media_type="application/json")
+    response.headers["Cache-Control"] = "public, max-age=300"
+    return Response(
+        content=geojson_str or '{"type":"FeatureCollection","features":[]}',
+        media_type="application/json",
+    )
 
 
-@router.post("/tram/sync")
-async def trigger_tram_sync(
-    background_tasks: BackgroundTasks,
-    payload: Optional[SyncCustomRequest] = None,
-):
-    bbox = payload.bbox.strip() if payload and payload.bbox else DEFAULT_WARSAW_BBOX
-    background_tasks.add_task(sync_tram_tracks_task, bbox)
-    return {
-        "status": "accepted",
-        "message": "Synchronizacja torowisk uruchomiona w tle.",
-        "target": bbox,
-    }
-
+# ==============================================================================
+# 3. SŁUPKI PRZYSTANKOWE ZTM (ztm_slupek_peronowy + ztm_zespol_przystankowy)
+# ==============================================================================
 
 @router.get("/tram/platforms")
 async def get_tram_platforms(response: Response) -> Response:
-    """Zwraca perony tramwajowe w GeoJSON bezpośrednio z PostGIS."""
+    """Zwraca słupki peronowe ZTM w GeoJSON bezpośrednio z PostGIS."""
     query = """
     SELECT json_build_object(
         'type', 'FeatureCollection',
-        'generator', 'postgis-platforms-engine',
+        'generator', 'postgis-ztm-slupki',
         'features', COALESCE(json_agg(
             json_build_object(
                 'type', 'Feature',
-                'id', osm_id,
+                'id', s.stop_tag,
                 'properties', json_build_object(
-                    'name', name,
-                    'cluster_name', cluster_name
+                    'stop_tag', s.stop_tag,
+                    'zespol_id', s.zespol_id,
+                    'nr_slupka', s.nr_slupka,
+                    'cluster_name', z.nazwa,
+                    'name', z.nazwa || ' ' || s.nr_slupka
                 ),
-                'geometry', ST_AsGeoJSON(geom)::json
+                'geometry', ST_AsGeoJSON(ST_Transform(s.geom_2180, 4326))::json
             )
         ), '[]'::json)
     )::text
-    FROM tram_platforms
-    WHERE geom IS NOT NULL;
+    FROM ztm_slupek_peronowy s
+    JOIN ztm_zespol_przystankowy z ON s.zespol_id = z.zespol_id
+    WHERE s.geom_2180 IS NOT NULL;
     """
     pool = get_pool()
     async with pool.acquire() as conn:
         geojson_str = await conn.fetchval(query)
 
-    response.headers["Cache-Control"] = "public, max-age=3600"
-    return Response(content=geojson_str or '{"type":"FeatureCollection","features":[]}', media_type="application/json")
-
-
-@router.post("/tram/platforms/sync")
-async def trigger_platforms_sync(
-    background_tasks: BackgroundTasks,
-    payload: Optional[SyncCustomRequest] = None,
-):
-    bbox = payload.bbox.strip() if payload and payload.bbox else DEFAULT_WARSAW_BBOX
-    background_tasks.add_task(sync_tram_platforms_task, bbox)
-    return {
-        "status": "accepted",
-        "message": "Synchronizacja peronów tramwajowych uruchomiona w tle.",
-        "target": bbox,
-    }
+    response.headers["Cache-Control"] = "public, max-age=300"
+    return Response(
+        content=geojson_str or '{"type":"FeatureCollection","features":[]}',
+        media_type="application/json",
+    )
