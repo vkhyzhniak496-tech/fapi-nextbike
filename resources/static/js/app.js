@@ -9,35 +9,18 @@ const FILTER_RULES = {
     tempo30: ['==', ['get', 'infra_type'], 'tempo30'],
 };
 
-function formatTime(val) {
-    if (!val) return "Brak danych";
-    const date = new Date(val);
-    return isNaN(date.getTime()) 
-        ? "Aktualne" 
-        : date.toLocaleTimeString('pl-PL', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-}
+let selectedWayId = null;
 
-function createBikePopupHTML(id, name, freeBikes, emptySlots) {
-    const encodedName = encodeURIComponent(name);
-    const cacheKey = Math.floor(Date.now() / 60000);
-    return `
-        <div class="popup-title">${name}</div>
-        <div style="margin: 6px 0;">
-            <span class="metric-badge">🚲 Rowery: <b>${freeBikes ?? '?'}</b></span>
-            <span class="metric-badge">🅿️ Stojaki: <b>${emptySlots ?? '?'}</b></span>
-        </div>
-        <div class="station-chart-container">
-            <img 
-                src="/analytics/station/${id}/chart.png?name=${encodedName}&t=${cacheKey}" 
-                class="station-chart-img" 
-                alt="Ładowanie wykresu..." 
-                onerror="this.parentElement.style.display='none'"
-            />
-        </div>
-    `;
+function setSelectedTrack(map, wayId) {
+    selectedWayId = wayId;
+    if (map.getLayer('tram-tracks-selected')) {
+        map.setFilter('tram-tracks-selected', [
+            '==',
+            ['get', 'way_id'],
+            wayId ?? -1
+        ]);
+    }
 }
-
-// --- 1. REJESTRACJA WARSTW MAPLIBRE ---
 
 function setupLayers(map) {
     // A. Ścieżki rowerowe
@@ -56,13 +39,29 @@ function setupLayers(map) {
                 'tempo30', '#3498db',
                 '#3498db'
             ],
-            'line-width': 3,
-            'line-opacity': 0.85,
+            'line-width': 2.5,
+            'line-opacity': 0.75,
         },
     });
 
-    // B. Torowiska tramwajowe (statyczne prędkości z infra_odcinek_toru; NULL = stary fiolet)
+    // B. Torowiska tramwajowe (kolory dopasowane do legendy w index.html)
     map.addSource('tram-network', { type: 'geojson', data: '/network/tram' });
+
+    // Warstwa podświetlenia klikniętego odcinka torowiska (pod główną linią jako poświata + na wierzchu)
+    map.addLayer({
+        id: 'tram-tracks-selected',
+        type: 'line',
+        source: 'tram-network',
+        filter: ['==', ['get', 'way_id'], -1],
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+            'line-color': '#00e5ff',
+            'line-width': 7.5,
+            'line-opacity': 0.95,
+        },
+    });
+
+    // Główna warstwa prędkości torowisk
     map.addLayer({
         id: 'tram-tracks',
         type: 'line',
@@ -72,39 +71,48 @@ function setupLayers(map) {
             'line-color': [
                 'case',
                 ['==', ['get', 'maxspeed_kmh'], null],
-                '#3b0141',
+                '#000000',     // Brak danych (NULL) -> czarny
                 [
                     'step',
                     ['to-number', ['get', 'maxspeed_kmh']],
-                    '#ef4444',     // <= 20 km/h
-                    25, '#f97316', // 25–35 km/h
-                    40, '#eab308', // 40–45 km/h
-                    50, '#22c55e', // 50–55 km/h
-                    60, '#06b6d4'  // >= 60 km/h
+                    '#720404',     // <= 20 km/h
+                    25, '#b6520b', // 25–35 km/h
+                    40, '#9a9503', // 40–45 km/h
+                    50, '#1f6037', // 50–55 km/h
+                    60, '#611268'  // >= 60 km/h
                 ]
             ],
-            'line-width': 2.8,
-            'line-opacity': 0.9,
+            'line-width': 3.2,
+            'line-opacity': 0.95,
         },
     });
 
-    // Podgląd prędkości i way_id po kliknięciu w odcinek torowiska
+    // Kliknięcie w odcinek torowiska -> podświetlenie + popup
     map.on('click', 'tram-tracks', (e) => {
         const p = e.features[0].properties;
+        const wayId = Number(p.way_id);
+        setSelectedTrack(map, wayId);
+
         const hasSpeed = p.maxspeed_kmh !== null && p.maxspeed_kmh !== undefined && p.maxspeed_kmh !== 'null';
         const speedText = hasSpeed
             ? `<b>${p.maxspeed_kmh} km/h</b>`
-            : '<span style="color: #3b0141; font-weight: 600;">Brak danych (NULL)</span>';
+            : '<span style="color: #000000; font-weight: 600;">Brak danych (NULL)</span>';
         const lenText = p.dlugosc_m ? `${p.dlugosc_m} m` : '–';
 
-        new maplibregl.Popup({ offset: 6 })
+        const popup = new maplibregl.Popup({ offset: 6 })
             .setLngLat(e.lngLat)
             .setHTML(`
-                <div class="popup-title">🛤️ Torowisko #${p.way_id}</div>
+                <div class="popup-title">Odcinek toru#${wayId}</div>
                 <div style="font-size: 13px; margin: 4px 0;">Prędkość OSM: ${speedText}</div>
-                <div style="font-size: 12px; color: #64748b;">Długość odcinka: <b>${lenText}</b></div>
+                <div style="font-size: 12px; color: #64748b;">Długość: <b>${lenText}</b></div>
             `)
             .addTo(map);
+
+        popup.on('close', () => {
+            if (selectedWayId === wayId) {
+                setSelectedTrack(map, null);
+            }
+        });
     });
 
     map.on('mouseenter', 'tram-tracks', () => { map.getCanvas().style.cursor = 'pointer'; });
@@ -141,65 +149,9 @@ function setupLayers(map) {
             'text-halo-width': 1.5,
         },
     });
-
-    // D. Stacje Veturilo (nietknięte)
-    map.addSource('veturilo-stations', {
-        type: 'geojson',
-        data: { type: 'FeatureCollection', features: [] }
-    });
-    map.addLayer({
-        id: 'stations-point',
-        type: 'circle',
-        source: 'veturilo-stations',
-        paint: {
-            'circle-radius': [
-                'interpolate', ['linear'], ['get', 'free_bikes'],
-                0, 4,
-                5, 7,
-                15, 12
-            ],
-            'circle-color': [
-                'case',
-                ['==', ['get', 'free_bikes'], 0], '#e74c3c',
-                '#2ecc71'
-            ],
-            'circle-stroke-width': 1.5,
-            'circle-stroke-color': '#ffffff'
-        }
-    });
-
-    map.on('click', 'stations-point', (e) => {
-        const p = e.features[0].properties;
-        new maplibregl.Popup({ offset: 8 })
-            .setLngLat(e.lngLat)
-            .setHTML(createBikePopupHTML(p.id, p.name, p.free_bikes, p.empty_slots))
-            .addTo(map);
-    });
-
-    map.on('mouseenter', 'stations-point', () => { map.getCanvas().style.cursor = 'pointer'; });
-    map.on('mouseleave', 'stations-point', () => { map.getCanvas().style.cursor = ''; });
 }
 
-// --- 2. POBIERANIE DANYCH ---
-
-async function fetchStations(map) {
-    try {
-        const res = await fetch('/bikes/citybikes/warsaw');
-        const data = await res.json();
-        if (data.last_update) {
-            const label = document.getElementById('last-update-label');
-            if (label) label.innerText = formatTime(data.last_update);
-        }
-        if (map && map.getSource('veturilo-stations')) {
-            map.getSource('veturilo-stations').setData(data);
-        }
-        return data;
-    } catch (err) {
-        console.error("Błąd pobierania stacji Veturilo:", err);
-    }
-}
-
-// --- 3. FILTRY I INTERAKCJA UI ---
+// --- FILTRY I INTERAKCJA UI ---
 
 function updateCyclewaysFilter(map) {
     if (!map || !map.getLayer('cycleways-lines')) return;
@@ -223,6 +175,7 @@ function toggleTramTracks(map) {
     const state = isVisible ? 'visible' : 'none';
 
     const tramLayers = [
+        'tram-tracks-selected',
         'tram-tracks',
         'tram-platforms-circle',
         'tram-platforms-label'
@@ -233,34 +186,7 @@ function toggleTramTracks(map) {
     });
 }
 
-function handleUrlTarget(map, initialData) {
-    const params = new URLSearchParams(window.location.search);
-    const lat = parseFloat(params.get('lat'));
-    const lng = parseFloat(params.get('lng'));
-    const targetId = params.get('station') || params.get('id');
-    const targetName = decodeURIComponent(params.get('name') || 'Stacja');
-
-    if (!isNaN(lat) && !isNaN(lng)) {
-        map.flyTo({ center: [lng, lat], zoom: 16.5, speed: 1.6, essential: true });
-
-        if (targetId) {
-            let freeBikes, emptySlots;
-            if (initialData?.features) {
-                const match = initialData.features.find(item => item.properties.id === targetId);
-                if (match) {
-                    freeBikes = match.properties.free_bikes;
-                    emptySlots = match.properties.empty_slots;
-                }
-            }
-            new maplibregl.Popup({ offset: 8 })
-                .setLngLat([lng, lat])
-                .setHTML(createBikePopupHTML(targetId, targetName, freeBikes, emptySlots))
-                .addTo(map);
-        }
-    }
-}
-
-// --- 4. START APLIKACJI ---
+// --- START APLIKACJI ---
 
 document.addEventListener('DOMContentLoaded', () => {
     const map = new maplibregl.Map({
@@ -286,11 +212,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     document.getElementById('filter-trams')?.addEventListener('change', () => toggleTramTracks(map));
 
-    map.on('load', async () => {
+    map.on('load', () => {
         setupLayers(map);
-
-        const initialStations = await fetchStations(map);
-        handleUrlTarget(map, initialStations);
-        setInterval(() => fetchStations(map), 30000);
     });
 });
