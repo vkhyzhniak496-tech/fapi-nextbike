@@ -6,7 +6,7 @@
     <title>Warszawa - Infrastruktura rowerowa, tramwaje i GTFS</title>
     <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
     <link href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" rel="stylesheet" />
-    <link rel="stylesheet" href="/static/css/styles.css?v=5.2">
+    <link rel="stylesheet" href="/static/css/styles.css?v=5.3">
 </head>
 <body>
     <div id="info-box" class="glass-panel">
@@ -17,35 +17,25 @@
         <div class="update-time">Veturilo (CityBikes): <span id="last-update-label">Poza sezonem / gotowy</span></div>
     </div>
 
-    <div id="gtfs-route-pill" class="glass-panel gtfs-route-pill hidden" role="status" aria-live="polite">
-        <span id="gtfs-pill-badge" class="gtfs-line-badge"></span>
-        <div class="gtfs-route-pill-text">
-            <span id="gtfs-pill-title" class="gtfs-route-pill-title"></span>
-            <span id="gtfs-pill-meta" class="gtfs-route-pill-meta"></span>
-        </div>
-        <div class="gtfs-route-pill-actions">
-            <button id="btn-gtfs-pill-fit" class="gtfs-icon-btn" type="button" title="Dopasuj widok do trasy" aria-label="Dopasuj widok do trasy">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="15 3 21 3 21 9"></polyline>
-                    <polyline points="9 21 3 21 3 15"></polyline>
-                    <line x1="21" y1="3" x2="14" y2="10"></line>
-                    <line x1="3" y1="21" x2="10" y2="14"></line>
-                </svg>
-            </button>
-            <button id="btn-gtfs-pill-clear" class="gtfs-icon-btn gtfs-icon-btn-close" type="button" title="Wyczyść trasę" aria-label="Wyczyść trasę">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
-                    <line x1="18" y1="6" x2="6" y2="18"></line>
-                    <line x1="6" y1="6" x2="18" y2="18"></line>
-                </svg>
-            </button>
-        </div>
-    </div>
-
     <aside id="gtfs-stop-sheet" class="glass-panel gtfs-stop-sheet" aria-hidden="true" role="dialog" aria-label="Tablica odjazdów przystanku">
-        <div id="gtfs-sheet-handle-bar" class="gtfs-sheet-handle-bar">
+        <div id="gtfs-sheet-handle-bar" class="gtfs-sheet-handle-bar" title="Zwiń lub rozwiń panel">
             <span class="gtfs-sheet-handle" aria-hidden="true"></span>
         </div>
-        <button id="btn-gtfs-close-sheet" class="gtfs-sheet-close" type="button" aria-label="Zamknij tablicę odjazdów">&times;</button>
+        <button id="btn-gtfs-close-sheet" class="gtfs-sheet-close" type="button" aria-label="Zamknij panel przystanku">&times;</button>
+        <button id="gtfs-sheet-collapsed-bar" class="gtfs-sheet-collapsed-bar" type="button" aria-label="Rozwiń panel przystanku">
+            <div class="gtfs-collapsed-left">
+                <span id="gtfs-collapsed-badge" class="gtfs-line-badge hidden"></span>
+                <div class="gtfs-collapsed-text">
+                    <div id="gtfs-collapsed-title" class="gtfs-collapsed-title"></div>
+                    <div id="gtfs-collapsed-subtitle" class="gtfs-collapsed-subtitle"></div>
+                </div>
+            </div>
+            <span class="gtfs-collapsed-chevron" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="18 15 12 9 6 15"></polyline>
+                </svg>
+            </span>
+        </button>
         <div id="gtfs-stop-sheet-body" class="gtfs-sheet-body"></div>
     </aside>
 
@@ -118,6 +108,6 @@
 
     <div id="map"></div>
 
-    <script src="/static/js/app.js?v=5.2"></script>
+    <script src="/static/js/app.js?v=5.3"></script>
 </body>
 </html>

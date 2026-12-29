@@ -520,50 +520,6 @@ body {
     vertical-align: middle;
 }
 
-/* Smukła pigułka aktywnej trasy u góry ekranu (wyłącznie gdy karta przystanku jest zamknięta) */
-.gtfs-route-pill {
-    position: fixed;
-    top: 14px;
-    left: 50%;
-    transform: translateX(-50%);
-    z-index: 22;
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    padding: 6px 8px 6px 10px;
-    border-radius: 999px;
-    max-width: min(440px, calc(100vw - 120px));
-    transition: opacity 0.18s ease, transform 0.18s ease;
-}
-
-.gtfs-route-pill.hidden {
-    display: none;
-}
-
-.gtfs-route-pill-text {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-}
-
-.gtfs-route-pill-title {
-    font-size: 12.5px;
-    font-weight: 700;
-    color: var(--text-main);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.gtfs-route-pill-meta {
-    font-size: 10.5px;
-    color: var(--text-muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.gtfs-route-pill-actions,
 .gtfs-inline-route-actions {
     display: flex;
     align-items: center;
@@ -893,103 +849,192 @@ body {
     text-align: center;
 }
 
-/* Bottom Sheet dla ekranów mobilnych / dotykowych (domyślnie ukryty na desktopie) */
+/* Jednolity zwijany dolny panel przystanku GTFS (desktop + mobile/touch, bez dodatkowych popupów) */
 .gtfs-stop-sheet {
+    display: flex;
+    flex-direction: column;
+    position: fixed;
+    left: 50%;
+    bottom: 0;
+    z-index: 30;
+    width: min(420px, calc(100vw - 16px));
+    max-height: 62vh;
+    background: #ffffff;
+    border-radius: 16px 16px 0 0;
+    border: 1px solid rgba(15, 23, 42, 0.1);
+    border-bottom: none;
+    box-shadow: 0 -10px 32px rgba(15, 23, 42, 0.2);
+    overflow: hidden;
+    transform: translate(-50%, 108%);
+    transition: transform 0.26s cubic-bezier(0.16, 1, 0.3, 1);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.gtfs-stop-sheet.open {
+    transform: translate(-50%, 0);
+}
+
+.gtfs-sheet-handle-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 24px;
+    flex-shrink: 0;
+    background: #f8fafc;
+    cursor: pointer;
+    touch-action: none;
+}
+
+.gtfs-sheet-handle {
+    width: 40px;
+    height: 4px;
+    border-radius: 999px;
+    background: #cbd5e1;
+}
+
+.gtfs-sheet-close {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    z-index: 2;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: #475569;
+    font-size: 24px;
+    line-height: 1;
+    cursor: pointer;
+    touch-action: manipulation;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.gtfs-sheet-close:hover {
+    background: #f1f5f9;
+    color: #0f172a;
+}
+
+.gtfs-sheet-close:active {
+    background: #e2e8f0;
+}
+
+/* Belka widoczna wyłącznie gdy dolny panel jest zwinięty po wybraniu wariantu trasy */
+.gtfs-sheet-collapsed-bar {
     display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    min-height: 52px;
+    padding: 8px 14px 10px 16px;
+    border: none;
+    background: #ffffff;
+    text-align: left;
+    cursor: pointer;
+    touch-action: manipulation;
+    font-family: inherit;
+}
+
+.gtfs-sheet-collapsed-bar:hover {
+    background: #f8fafc;
+}
+
+.gtfs-collapsed-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+}
+
+.gtfs-collapsed-text {
+    min-width: 0;
+}
+
+.gtfs-collapsed-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #0f172a;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.gtfs-collapsed-subtitle {
+    font-size: 11px;
+    color: #64748b;
+    margin-top: 1px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.gtfs-collapsed-chevron {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: #f1f5f9;
+    color: #334155;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.gtfs-line-badge.hidden {
+    display: none;
+}
+
+.gtfs-sheet-body {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 1;
+}
+
+.gtfs-sheet-body .gtfs-popup-card {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 1;
+}
+
+.gtfs-sheet-body .gtfs-popup-header {
+    padding: 4px 54px 10px 16px;
+}
+
+.gtfs-sheet-body .gtfs-departures-list {
+    max-height: none;
+    flex: 1;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+}
+
+/* Stan zwinięty: ukrywa listę i główny przycisk X, zostawia klikalną belkę do rozwinięcia */
+.gtfs-stop-sheet.collapsed .gtfs-sheet-body,
+.gtfs-stop-sheet.collapsed .gtfs-sheet-close {
+    display: none;
+}
+
+.gtfs-stop-sheet.collapsed .gtfs-sheet-collapsed-bar {
+    display: flex;
 }
 
 @media (max-width: 768px), (pointer: coarse) {
     .gtfs-stop-sheet {
-        display: flex;
-        flex-direction: column;
-        position: fixed;
         left: 8px;
         right: 8px;
-        bottom: 0;
-        z-index: 30;
-        max-height: 62vh;
-        background: #ffffff;
-        border-radius: 16px 16px 0 0;
-        border: 1px solid rgba(15, 23, 42, 0.1);
-        border-bottom: none;
-        box-shadow: 0 -10px 32px rgba(15, 23, 42, 0.22);
-        overflow: hidden;
-        transform: translateY(105%);
-        transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
-        padding-bottom: env(safe-area-inset-bottom, 0px);
+        width: auto;
+        transform: translateY(108%);
     }
 
     .gtfs-stop-sheet.open {
         transform: translateY(0);
-    }
-
-    .gtfs-sheet-handle-bar {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        height: 24px;
-        flex-shrink: 0;
-        background: #f8fafc;
-        cursor: grab;
-        touch-action: none;
-    }
-
-    .gtfs-sheet-handle {
-        width: 40px;
-        height: 4px;
-        border-radius: 999px;
-        background: #cbd5e1;
-    }
-
-    .gtfs-sheet-close {
-        position: absolute;
-        top: 6px;
-        right: 6px;
-        z-index: 2;
-        width: 44px;
-        height: 44px;
-        min-width: 44px;
-        min-height: 44px;
-        border: none;
-        border-radius: 50%;
-        background: transparent;
-        color: #475569;
-        font-size: 24px;
-        line-height: 1;
-        cursor: pointer;
-        touch-action: manipulation;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-    }
-
-    .gtfs-sheet-close:active {
-        background: #e2e8f0;
-    }
-
-    .gtfs-sheet-body {
-        display: flex;
-        flex-direction: column;
-        min-height: 0;
-        flex: 1;
-    }
-
-    .gtfs-sheet-body .gtfs-popup-card {
-        display: flex;
-        flex-direction: column;
-        min-height: 0;
-        flex: 1;
-    }
-
-    .gtfs-sheet-body .gtfs-popup-header {
-        padding: 4px 54px 10px 16px;
-    }
-
-    .gtfs-sheet-body .gtfs-departures-list {
-        max-height: none;
-        flex: 1;
-        overflow-y: auto;
-        -webkit-overflow-scrolling: touch;
     }
 
     .gtfs-departure-row {
@@ -1020,15 +1065,6 @@ body {
         min-width: 44px;
         min-height: 44px;
         touch-action: manipulation;
-    }
-
-    .gtfs-route-pill {
-        top: 12px;
-        left: 12px;
-        right: 58px;
-        transform: none;
-        max-width: none;
-        padding: 4px 6px 4px 10px;
     }
 
     body.gtfs-sheet-open .fab-filters {
