@@ -9,12 +9,14 @@ from pydantic import BaseModel, computed_field, Field
 
 class Station(BaseModel):
     id: str
+    citybikes_uid: Optional[str] = None
     name: str
     lat: float
     lon: float
     capacity: int = 0
     free_bikes: int = 0
     empty_slots: int = 0
+    is_active: bool = True
     updated_at: Optional[str] = None
 
     @computed_field
@@ -35,11 +37,14 @@ class Station(BaseModel):
             "geometry": {"type": "Point", "coordinates": [self.lon, self.lat]},
             "properties": {
                 "id": self.id,
+                "uid": self.citybikes_uid,
                 "name": self.name,
+                "capacity": self.capacity,
                 "free_bikes": self.free_bikes,
                 "empty_slots": self.empty_slots,
                 "total_docks": self.total_docks,
                 "occupancy_pct": self.occupancy_pct,
+                "is_active": self.is_active,
                 "updated_at": self.updated_at,
             },
         }
@@ -48,25 +53,7 @@ class Station(BaseModel):
 class StationHistoryEntry(BaseModel):
     timestamp: datetime
     bikes: int
-
-
-class StationLeaderboardHub(BaseModel):
-    id: str
-    name: str
-    lat: float
-    lon: float
-    free_bikes: int
-    empty_slots: int
-    total_docks: int
-    occupancy_pct: float
-    nearest_stop_name: Optional[str] = None
-    nearest_cluster: Optional[str] = None
-    dist_to_tram_m: Optional[float] = None
-    tram_dwells_count: int = 0
-    tram_avg_dwell_sec: float = 0.0
-    dist_to_cycleway_m: Optional[float] = None
-    safe_network_meters: Optional[float] = None
-    hub_score: float
+    empty_slots: Optional[int] = None
 
 
 # ==========================================

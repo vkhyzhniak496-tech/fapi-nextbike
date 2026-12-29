@@ -16,69 +16,35 @@ class SyncCustomRequest(BaseModel):
 
 
 # ==============================================================================
-# 1. TRASY ROWEROWE
+# 1. TRASY ROWEROWE (infra_odcinek_rowerowy — EPSG:2180 -> GeoJSON EPSG:4326)
 # ==============================================================================
 
 @router.get("/safe-cycleways")
 async def get_safe_cycleways(response: Response) -> Response:
-    """Zwraca sklasyfikowane trasy rowerowe w natywnym GeoJSON prosto z PostGIS."""
+    """Zwraca znormalizowane trasy rowerowe z infra_odcinek_rowerowy w GeoJSON."""
     query = """
-    WITH classified AS (
-        SELECT 
-            way_id,
-            properties_json,
-            CASE 
-                WHEN (properties_json->>'highway' = 'cycleway')
-                     OR (properties_json->>'highway' IN ('path', 'footway', 'pedestrian') 
-                         AND properties_json->>'bicycle' = 'designated')
-                THEN 'ddr'
-
-                WHEN (
-                        properties_json->>'cycleway' IN ('lane', 'opposite_lane', 'track', 'opposite_track')
-                        OR properties_json->>'cycleway:left' IN ('lane', 'opposite_lane', 'track')
-                        OR properties_json->>'cycleway:right' IN ('lane', 'opposite_lane', 'track')
-                        OR properties_json->>'cycleway:both' IN ('lane', 'opposite_lane', 'track')
-                        OR properties_json->>'oneway:bicycle' = 'no'
-                        OR properties_json->>'cycleway:opposite' = 'yes'
-                     )
-                     AND COALESCE((properties_json->>'maxspeed')::integer, 50) <= 50
-                     AND properties_json->>'highway' NOT IN ('motorway', 'motorway_link', 'trunk', 'trunk_link', 'primary_link')
-                     AND COALESCE(properties_json->>'busway', '') NOT LIKE '%lane%'
-                     AND COALESCE(properties_json->>'cycleway', '') != 'share_busway'
-                THEN 'lane'
-
-                WHEN properties_json->>'highway' = 'living_street'
-                THEN 'woonerf'
-
-                WHEN (
-                        COALESCE((properties_json->>'maxspeed')::integer, 50) <= 30
-                        OR properties_json->>'zone:maxspeed' = 'PL:zone30'
-                        OR properties_json->>'highway' = 'residential'
-                     )
-                     AND properties_json->>'highway' NOT IN ('motorway', 'trunk', 'primary', 'primary_link', 'secondary_link')
-                THEN 'tempo30'
-
-                ELSE NULL
-            END AS infra_type,
-            geom
-        FROM cycleway_edges
-        WHERE geom IS NOT NULL
-          AND properties_json->>'highway' NOT IN ('motorway', 'motorway_link')
-    )
     SELECT json_build_object(
         'type', 'FeatureCollection',
-        'generator', 'postgis-cycleways-engine',
+        'generator', 'postgis-infra-odcinek-rowerowy',
         'features', COALESCE(json_agg(
             json_build_object(
                 'type', 'Feature',
                 'id', way_id,
-                'properties', properties_json || jsonb_build_object('infra_type', infra_type),
-                'geometry', ST_AsGeoJSON(geom)::json
+                'properties', json_build_object(
+                    'way_id', way_id,
+                    'infra_type', infra_type,
+                    'nazwa', nazwa,
+                    'highway', highway,
+                    'maxspeed_kmh', maxspeed_kmh,
+                    'is_oneway', is_oneway,
+                    'dlugosc_m', dlugosc_m
+                ),
+                'geometry', ST_AsGeoJSON(ST_Transform(geom_2180, 4326))::json
             )
         ), '[]'::json)
     )::text
-    FROM classified
-    WHERE infra_type IS NOT NULL;
+    FROM infra_odcinek_rowerowy
+    WHERE geom_2180 IS NOT NULL;
     """
     pool = get_pool()
     async with pool.acquire() as conn:
@@ -143,4 +109,3 @@ async def get_tram_network(response: Response) -> Response:
         content=geojson_str or '{"type":"FeatureCollection","features":[]}',
         media_type="application/json",
     )
-

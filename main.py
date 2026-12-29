@@ -82,24 +82,26 @@ async def get_map_view():
     return HTMLResponse(html_file.read_text(encoding="utf-8"))
 
 
-@app.get("/analytics/leaderboard", response_class=HTMLResponse)
-@app.get("/leaderboard", response_class=HTMLResponse)
-async def leaderboard_page():
-    template_path = RESOURCES_DIR / "templates" / "leaderboard.html"
-    if not template_path.exists():
-        raise HTTPException(status_code=404, detail="Brak pliku leaderboard.html w katalogu templates")
-    return HTMLResponse(template_path.read_text(encoding="utf-8"))
-
-
 @app.get("/stations")
 async def list_stations():
-    """Zwraca listę zarejestrowanych stacji Veturilo bezpośrednio z PostgreSQL."""
+    """Zwraca listę zarejestrowanych stacji Veturilo ze znormalizowanej tabeli veturilo_stacja."""
     pool = get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch("""
-            SELECT station_id, name, lat, lng 
-            FROM veturilo_stations 
-            ORDER BY name ASC;
+            SELECT
+                station_id,
+                citybikes_uid,
+                nazwa AS name,
+                ROUND(ST_Y(ST_Transform(geom_2180, 4326))::numeric, 6)::float AS lat,
+                ROUND(ST_X(ST_Transform(geom_2180, 4326))::numeric, 6)::float AS lng,
+                capacity,
+                free_bikes,
+                empty_slots,
+                is_active,
+                aktualizacja_at
+            FROM veturilo_stacja
+            WHERE is_active = TRUE
+            ORDER BY nazwa ASC;
         """)
         return [dict(r) for r in rows]
 
