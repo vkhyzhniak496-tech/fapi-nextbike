@@ -9,11 +9,18 @@ const FILTER_RULES = {
     tempo30: ['==', ['get', 'infra_type'], 'tempo30'],
 };
 
+const TOUCH_SHEET_MQ = window.matchMedia('(max-width: 768px), (pointer: coarse)');
+
 let selectedWayId = null;
 let selectedStopTag = null;
 let activeRouteKey = null;
 let activeRouteBounds = null;
 let activeStopPopup = null;
+let activeSheetRequestId = 0;
+
+function useBottomSheet() {
+    return TOUCH_SHEET_MQ.matches;
+}
 
 function escapeHtml(value) {
     return String(value ?? '')
@@ -37,6 +44,26 @@ function parsePropArray(raw) {
     return [];
 }
 
+function pickNearestFeature(features, lngLat) {
+    if (!features || features.length === 0) return null;
+    if (features.length === 1 || !lngLat) return features[0];
+
+    let best = features[0];
+    let bestDistSq = Infinity;
+    for (const feat of features) {
+        const coords = feat.geometry?.coordinates;
+        if (!Array.isArray(coords) || coords.length < 2) continue;
+        const dx = coords[0] - lngLat.lng;
+        const dy = coords[1] - lngLat.lat;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < bestDistSq) {
+            bestDistSq = distSq;
+            best = feat;
+        }
+    }
+    return best;
+}
+
 function setSelectedTrack(map, wayId) {
     selectedWayId = wayId;
     if (map.getLayer('tram-tracks-selected')) {
@@ -57,6 +84,26 @@ function setSelectedStop(map, stopTag) {
             stopTag ?? '__none__'
         ]);
     }
+}
+
+function closeStopSheet(map) {
+    const sheet = document.getElementById('gtfs-stop-sheet');
+    if (sheet) {
+        sheet.classList.remove('open');
+        sheet.setAttribute('aria-hidden', 'true');
+    }
+    document.body.classList.remove('gtfs-sheet-open');
+    if (map && !activeStopPopup) {
+        setSelectedStop(map, null);
+    }
+}
+
+function closeStopUI(map) {
+    if (activeStopPopup) {
+        activeStopPopup.remove();
+        activeStopPopup = null;
+    }
+    closeStopSheet(map);
 }
 
 function clearHighlightedRoute(map) {
@@ -170,7 +217,7 @@ function formatStopTypeLabel(transportType) {
     return 'Przystanek tramwajowo-autobusowy';
 }
 
-function buildStopPopupHtml(props) {
+function buildStopCardHtml(props) {
     const label = escapeHtml(props.label || `${props.zespol_nazwa || ''} ${props.nr_slupka || ''}`.trim());
     const ttype = props.transport_type || 'tram';
     const tramSet = new Set(parsePropArray(props.tram_lines));
@@ -203,51 +250,20 @@ function buildStopPopupHtml(props) {
     `;
 }
 
-async function openGtfsStopPopup(map, feature, lngLat) {
-    const props = feature.properties;
-    const stopTag = props.stop_tag;
-
-    setSelectedTrack(map, null);
-    setSelectedStop(map, stopTag);
-
-    if (activeStopPopup) {
-        activeStopPopup.remove();
-    }
-
-    const popup = new maplibregl.Popup({
-        offset: 10,
-        maxWidth: '360px',
-        className: 'gtfs-stop-popup',
-    })
-        .setLngLat(lngLat)
-        .setHTML(buildStopPopupHtml(props))
-        .addTo(map);
-
-    activeStopPopup = popup;
-
-    popup.on('close', () => {
-        if (selectedStopTag === stopTag) {
-            setSelectedStop(map, null);
-        }
-        if (activeStopPopup === popup) {
-            activeStopPopup = null;
-        }
-    });
-
+async function populateStopDepartures(map, containerEl, stopTag, requestId) {
     try {
         const res = await fetch(`/gtfs/stops/${encodeURIComponent(stopTag)}/departures?limit=12`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
 
-        const popupEl = popup.getElement();
-        if (!popupEl) return;
+        if (requestId !== activeSheetRequestId || !containerEl || !containerEl.isConnected) return;
 
-        const clockEl = popupEl.querySelector('.gtfs-popup-clock-now');
+        const clockEl = containerEl.querySelector('.gtfs-popup-clock-now');
         if (clockEl && data.current_time) {
             clockEl.textContent = `Stan na ${data.current_time.slice(0, 5)}`;
         }
 
-        const listEl = popupEl.querySelector('.gtfs-departures-list');
+        const listEl = containerEl.querySelector('.gtfs-departures-list');
         if (!listEl) return;
 
         const departures = data.departures || [];
@@ -304,13 +320,69 @@ async function openGtfsStopPopup(map, feature, lngLat) {
             });
         });
     } catch (err) {
-        const popupEl = popup.getElement();
-        const listEl = popupEl?.querySelector('.gtfs-departures-list');
+        if (requestId !== activeSheetRequestId) return;
+        const listEl = containerEl?.querySelector('.gtfs-departures-list');
         if (listEl) {
             listEl.innerHTML = '<div class="gtfs-popup-state">Nie udało się pobrać odjazdów.</div>';
         }
         console.error('[GTFS] Błąd pobierania odjazdów:', err);
     }
+}
+
+async function openGtfsStopCard(map, feature, lngLat) {
+    const props = feature.properties;
+    const stopTag = props.stop_tag;
+    const requestId = ++activeSheetRequestId;
+
+    setSelectedTrack(map, null);
+    setSelectedStop(map, stopTag);
+
+    if (useBottomSheet()) {
+        if (activeStopPopup) {
+            activeStopPopup.remove();
+            activeStopPopup = null;
+        }
+        document.getElementById('legend')?.classList.remove('active');
+
+        const sheet = document.getElementById('gtfs-stop-sheet');
+        const body = document.getElementById('gtfs-stop-sheet-body');
+        if (!sheet || !body) return;
+
+        body.innerHTML = buildStopCardHtml(props);
+        sheet.classList.add('open');
+        sheet.setAttribute('aria-hidden', 'false');
+        document.body.classList.add('gtfs-sheet-open');
+
+        await populateStopDepartures(map, body, stopTag, requestId);
+        return;
+    }
+
+    closeStopSheet(map);
+    if (activeStopPopup) {
+        activeStopPopup.remove();
+    }
+
+    const popup = new maplibregl.Popup({
+        offset: 10,
+        maxWidth: '360px',
+        className: 'gtfs-stop-popup',
+    })
+        .setLngLat(lngLat)
+        .setHTML(buildStopCardHtml(props))
+        .addTo(map);
+
+    activeStopPopup = popup;
+
+    popup.on('close', () => {
+        if (selectedStopTag === stopTag) {
+            setSelectedStop(map, null);
+        }
+        if (activeStopPopup === popup) {
+            activeStopPopup = null;
+        }
+    });
+
+    await populateStopDepartures(map, popup.getElement(), stopTag, requestId);
 }
 
 function setupLayers(map) {
@@ -376,7 +448,7 @@ function setupLayers(map) {
         },
     });
 
-    // C. Podświetlenie wybranego wariantu trasy GTFS (pod słupkami, nad torowiskami)
+    // C. Podświetlenie wybranego wariantu trasy GTFS (widoczne niezależnie od zoomu)
     const emptyFc = { type: 'FeatureCollection', features: [] };
     map.addSource('gtfs-selected-route', { type: 'geojson', data: emptyFc });
     map.addSource('gtfs-selected-route-stops', { type: 'geojson', data: emptyFc });
@@ -405,8 +477,9 @@ function setupLayers(map) {
         },
     });
 
+    // Przystanki aktywnej, podświetlonej trasy — zawsze widoczne na każdym zoomie
     map.addLayer({
-        id: 'gtfs-route-stops',
+        id: 'gtfs-active-route-stops',
         type: 'circle',
         source: 'gtfs-selected-route-stops',
         paint: {
@@ -426,7 +499,7 @@ function setupLayers(map) {
         },
     });
 
-    // D. Słupki przystankowe GTFS (tramwaj / autobus / wspólny)
+    // D. Słupki przystankowe GTFS (widoczne od większego zbliżenia: minzoom 13.5 / 14.5)
     map.addSource('gtfs-stops', { type: 'geojson', data: '/gtfs/stops' });
 
     map.addLayer({
@@ -435,7 +508,7 @@ function setupLayers(map) {
         source: 'gtfs-stops',
         filter: ['==', ['get', 'stop_tag'], '__none__'],
         paint: {
-            'circle-radius': 13,
+            'circle-radius': 14,
             'circle-color': [
                 'match', ['get', 'transport_type'],
                 'tram', '#dc2626',
@@ -453,13 +526,13 @@ function setupLayers(map) {
         id: 'gtfs-stops-circle',
         type: 'circle',
         source: 'gtfs-stops',
+        minzoom: 13.5,
         paint: {
             'circle-radius': [
                 'interpolate', ['linear'], ['zoom'],
-                11, 3.2,
-                13, 4.6,
+                13.5, 4.8,
                 15, 6.5,
-                17, 8
+                17, 8.2
             ],
             'circle-color': [
                 'match', ['get', 'transport_type'],
@@ -470,8 +543,7 @@ function setupLayers(map) {
             ],
             'circle-stroke-width': [
                 'interpolate', ['linear'], ['zoom'],
-                11, 1.2,
-                14, 1.8,
+                13.5, 1.6,
                 16, 2.2
             ],
             'circle-stroke-color': '#ffffff',
@@ -483,13 +555,13 @@ function setupLayers(map) {
         id: 'gtfs-stops-label',
         type: 'symbol',
         source: 'gtfs-stops',
-        minzoom: 14,
+        minzoom: 14.5,
         layout: {
             'text-field': ['get', 'label'],
             'text-size': [
                 'interpolate', ['linear'], ['zoom'],
-                14, 10.5,
-                16, 12.5
+                14.5, 10.5,
+                16.5, 12.5
             ],
             'text-offset': [0, 1.15],
             'text-anchor': 'top',
@@ -503,22 +575,37 @@ function setupLayers(map) {
         },
     });
 
-    // Kliknięcie w słupek GTFS -> popup w stylu Google Maps
-    map.on('click', 'gtfs-stops-circle', (e) => {
-        if (!e.features || e.features.length === 0) return;
-        const feat = e.features[0];
-        const coords = feat.geometry?.coordinates;
-        const lngLat = coords ? [coords[0], coords[1]] : e.lngLat;
-        openGtfsStopPopup(map, feat, lngLat);
+    // Niewidoczna, powiększona strefa dotykowa (radius 18 px) nad kółkami przystanków
+    map.addLayer({
+        id: 'gtfs-stops-hit',
+        type: 'circle',
+        source: 'gtfs-stops',
+        minzoom: 13.5,
+        paint: {
+            'circle-radius': 18,
+            'circle-opacity': 0,
+            'circle-stroke-opacity': 0,
+        },
     });
 
-    map.on('mouseenter', 'gtfs-stops-circle', () => { map.getCanvas().style.cursor = 'pointer'; });
-    map.on('mouseleave', 'gtfs-stops-circle', () => { map.getCanvas().style.cursor = ''; });
+    // Kliknięcie / tapnięcie w strefę dotykową słupka GTFS -> popup (desktop) lub Bottom Sheet (mobile/touch)
+    map.on('click', 'gtfs-stops-hit', (e) => {
+        const feat = pickNearestFeature(e.features, e.lngLat);
+        if (!feat) return;
+        const coords = feat.geometry?.coordinates;
+        const lngLat = coords ? [coords[0], coords[1]] : e.lngLat;
+        openGtfsStopCard(map, feat, lngLat);
+    });
+
+    map.on('mouseenter', 'gtfs-stops-hit', () => { map.getCanvas().style.cursor = 'pointer'; });
+    map.on('mouseleave', 'gtfs-stops-hit', () => { map.getCanvas().style.cursor = ''; });
 
     // Kliknięcie w odcinek torowiska -> podświetlenie + popup (z priorytetem dla słupków GTFS)
     map.on('click', 'tram-tracks', (e) => {
-        const gtfsHits = map.queryRenderedFeatures(e.point, { layers: ['gtfs-stops-circle'] });
-        if (gtfsHits.length > 0) return;
+        if (map.getLayer('gtfs-stops-hit')) {
+            const gtfsHits = map.queryRenderedFeatures(e.point, { layers: ['gtfs-stops-hit'] });
+            if (gtfsHits.length > 0) return;
+        }
 
         const p = e.features[0].properties;
         const wayId = Number(p.way_id);
@@ -592,15 +679,37 @@ function toggleGtfsStops(map) {
         'gtfs-stops-selected-halo',
         'gtfs-stops-circle',
         'gtfs-stops-label',
+        'gtfs-stops-hit',
     ];
 
     gtfsLayers.forEach(id => {
         if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', state);
     });
 
-    if (!isVisible && activeStopPopup) {
-        activeStopPopup.remove();
+    if (!isVisible) {
+        closeStopUI(map);
     }
+}
+
+function setupSheetSwipeDismiss(map) {
+    const handleBar = document.getElementById('gtfs-sheet-handle-bar');
+    if (!handleBar) return;
+
+    let startY = null;
+    handleBar.addEventListener('touchstart', (e) => {
+        if (e.touches.length === 1) {
+            startY = e.touches[0].clientY;
+        }
+    }, { passive: true });
+
+    handleBar.addEventListener('touchend', (e) => {
+        if (startY === null || e.changedTouches.length === 0) return;
+        const deltaY = e.changedTouches[0].clientY - startY;
+        startY = null;
+        if (deltaY > 48) {
+            closeStopSheet(map);
+        }
+    }, { passive: true });
 }
 
 // --- START APLIKACJI ---
@@ -610,7 +719,7 @@ document.addEventListener('DOMContentLoaded', () => {
         container: 'map',
         style: 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json',
         center: [21.012, 52.230],
-        zoom: 12.5
+        zoom: 13.5
     });
 
     map.addControl(new maplibregl.NavigationControl(), 'top-right');
@@ -620,9 +729,29 @@ document.addEventListener('DOMContentLoaded', () => {
         showUserLocation: true
     }), 'top-right');
 
-    const toggleMobile = () => document.getElementById('legend')?.classList.toggle('active');
+    const toggleMobile = () => {
+        const legend = document.getElementById('legend');
+        if (!legend) return;
+        const willOpen = !legend.classList.contains('active');
+        if (willOpen) {
+            closeStopSheet(map);
+        }
+        legend.classList.toggle('active', willOpen);
+    };
     document.getElementById('btn-toggle-filters')?.addEventListener('click', toggleMobile);
-    document.getElementById('btn-close-legend')?.addEventListener('click', toggleMobile);
+    document.getElementById('btn-close-legend')?.addEventListener('click', () => {
+        document.getElementById('legend')?.classList.remove('active');
+    });
+    document.getElementById('btn-gtfs-close-sheet')?.addEventListener('click', () => {
+        closeStopSheet(map);
+    });
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            closeStopSheet(map);
+        }
+    });
+
+    setupSheetSwipeDismiss(map);
 
     ['filter-ddr', 'filter-lane', 'filter-woonerf', 'filter-tempo30'].forEach(id => {
         document.getElementById(id)?.addEventListener('change', () => updateCyclewaysFilter(map));
@@ -635,7 +764,12 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     document.getElementById('btn-gtfs-fit-route')?.addEventListener('click', () => {
         if (activeRouteBounds) {
-            map.fitBounds(activeRouteBounds, { padding: 60, maxZoom: 15, duration: 700 });
+            const bottomPad = document.body.classList.contains('gtfs-sheet-open') ? 260 : 60;
+            map.fitBounds(activeRouteBounds, {
+                padding: { top: 80, right: 48, bottom: bottomPad, left: 48 },
+                maxZoom: 15,
+                duration: 700
+            });
         }
     });
 

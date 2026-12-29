@@ -201,6 +201,7 @@ body {
     padding: 4px 0;
     cursor: pointer;
     user-select: none;
+    touch-action: manipulation;
 }
 
 .legend-row input[type="checkbox"] {
@@ -385,8 +386,8 @@ body {
     display: none;
 }
 
-/* ================= 6. RWD: EKRANY MOBILNE (Smartfony <= 640px) ================= */
-@media (max-width: 640px) {
+/* ================= 6. RWD: EKRANY MOBILNE I DOTYKOWE ================= */
+@media (max-width: 768px) {
     /* Pływający przycisk FAB w prawym dolnym rogu */
     .fab-filters {
         display: flex;
@@ -396,8 +397,10 @@ body {
         bottom: 24px;
         right: 16px;
         z-index: 20;
-        width: 46px;
-        height: 46px;
+        width: 48px;
+        height: 48px;
+        min-width: 44px;
+        min-height: 44px;
         background: var(--bg-surface);
         backdrop-filter: blur(12px);
         -webkit-backdrop-filter: blur(12px);
@@ -406,6 +409,7 @@ body {
         border-radius: 50%;
         box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);
         cursor: pointer;
+        touch-action: manipulation;
         transition: transform 0.2s ease;
     }
 
@@ -413,11 +417,13 @@ body {
         transform: scale(0.92);
     }
 
-    /* Wysuwany arkusz od dołu ekranu */
+    /* Wysuwany arkusz filtrów od dołu ekranu */
     #legend {
         left: 12px;
         right: 12px;
         bottom: 16px;
+        max-height: 78vh;
+        overflow-y: auto;
         padding: 16px;
         border-radius: 14px;
         transform: translateY(160%); /* Ukryty pod ekranem */
@@ -444,18 +450,25 @@ body {
         border: none;
         font-size: 24px;
         line-height: 1;
+        min-width: 44px;
+        min-height: 44px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
         cursor: pointer;
         color: var(--text-muted);
-        padding: 0 4px;
+        border-radius: 8px;
+        touch-action: manipulation;
     }
 
     .legend-row {
-        padding: 7px 0; /* Większy obszar pod kciuk na ekranie smartfona */
+        min-height: 44px;
+        padding: 6px 0;
     }
 
     .legend-row input[type="checkbox"] {
-        width: 18px;
-        height: 18px;
+        width: 20px;
+        height: 20px;
     }
 
     .legend-line {
@@ -563,11 +576,16 @@ body {
     background: #eff6ff;
     color: #1d4ed8;
     border: 1px solid #bfdbfe;
-    border-radius: 6px;
-    padding: 4px 9px;
-    font-size: 11.5px;
+    border-radius: 8px;
+    min-height: 44px;
+    padding: 0 12px;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
+    touch-action: manipulation;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     transition: background 0.15s ease;
 }
 
@@ -579,12 +597,15 @@ body {
     background: transparent;
     border: none;
     color: var(--text-muted);
-    font-size: 20px;
+    font-size: 22px;
     line-height: 1;
-    width: 26px;
-    height: 26px;
-    border-radius: 6px;
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+    border-radius: 8px;
     cursor: pointer;
+    touch-action: manipulation;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -719,12 +740,14 @@ body {
     justify-content: space-between;
     gap: 10px;
     width: 100%;
+    min-height: 44px;
     padding: 8px 16px;
     border: none;
     border-bottom: 1px solid #f1f5f9;
     background: transparent;
     text-align: left;
     cursor: pointer;
+    touch-action: manipulation;
     font-family: inherit;
     transition: background 0.14s ease;
 }
@@ -819,15 +842,140 @@ body {
     text-align: center;
 }
 
-@media (max-width: 640px) {
-    .gtfs-stop-popup .maplibregl-popup-content {
-        width: min(320px, calc(100vw - 24px));
+/* Bottom Sheet dla ekranów mobilnych / dotykowych (domyślnie ukryty na desktopie) */
+.gtfs-stop-sheet {
+    display: none;
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+    .gtfs-stop-sheet {
+        display: flex;
+        flex-direction: column;
+        position: fixed;
+        left: 8px;
+        right: 8px;
+        bottom: 0;
+        z-index: 30;
+        max-height: 62vh;
+        background: #ffffff;
+        border-radius: 16px 16px 0 0;
+        border: 1px solid rgba(15, 23, 42, 0.1);
+        border-bottom: none;
+        box-shadow: 0 -10px 32px rgba(15, 23, 42, 0.22);
+        overflow: hidden;
+        transform: translateY(105%);
+        transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+        padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+
+    .gtfs-stop-sheet.open {
+        transform: translateY(0);
+    }
+
+    .gtfs-sheet-handle-bar {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        height: 24px;
+        flex-shrink: 0;
+        background: #f8fafc;
+        cursor: grab;
+        touch-action: none;
+    }
+
+    .gtfs-sheet-handle {
+        width: 40px;
+        height: 4px;
+        border-radius: 999px;
+        background: #cbd5e1;
+    }
+
+    .gtfs-sheet-close {
+        position: absolute;
+        top: 6px;
+        right: 6px;
+        z-index: 2;
+        width: 44px;
+        height: 44px;
+        min-width: 44px;
+        min-height: 44px;
+        border: none;
+        border-radius: 50%;
+        background: transparent;
+        color: #475569;
+        font-size: 24px;
+        line-height: 1;
+        cursor: pointer;
+        touch-action: manipulation;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+    }
+
+    .gtfs-sheet-close:active {
+        background: #e2e8f0;
+    }
+
+    .gtfs-sheet-body {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        flex: 1;
+    }
+
+    .gtfs-sheet-body .gtfs-popup-card {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        flex: 1;
+    }
+
+    .gtfs-sheet-body .gtfs-popup-header {
+        padding: 4px 54px 10px 16px;
+    }
+
+    .gtfs-sheet-body .gtfs-departures-list {
+        max-height: none;
+        flex: 1;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+    }
+
+    .gtfs-departure-row {
+        min-height: 52px;
+        padding: 10px 16px;
+    }
+
+    .legend-row {
+        min-height: 44px;
+        touch-action: manipulation;
+    }
+
+    .fab-filters {
+        min-width: 44px;
+        min-height: 44px;
+        touch-action: manipulation;
     }
 
     .gtfs-route-banner {
-        bottom: 80px;
+        bottom: 84px;
         left: 12px;
         right: 12px;
         max-width: none;
+        padding: 8px 10px;
+    }
+
+    /* Gdy Bottom Sheet jest otwarty, przenieś baner trasy na górę, by nie był zasłonięty */
+    body.gtfs-sheet-open .gtfs-route-banner {
+        top: 12px;
+        bottom: auto;
+        left: 12px;
+        right: 58px;
+        z-index: 31;
+    }
+
+    body.gtfs-sheet-open .fab-filters {
+        opacity: 0;
+        pointer-events: none;
     }
 }
