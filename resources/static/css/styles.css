@@ -520,38 +520,34 @@ body {
     vertical-align: middle;
 }
 
-/* Pływający pasek aktywnej podświetlonej trasy */
-.gtfs-route-banner {
-    position: absolute;
-    bottom: 24px;
-    left: 16px;
-    z-index: 15;
+/* Smukła pigułka aktywnej trasy u góry ekranu (wyłącznie gdy karta przystanku jest zamknięta) */
+.gtfs-route-pill {
+    position: fixed;
+    top: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 22;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 10px 14px;
-    max-width: min(400px, calc(100vw - 88px));
-    transition: opacity 0.2s ease, transform 0.2s ease;
+    gap: 9px;
+    padding: 6px 8px 6px 10px;
+    border-radius: 999px;
+    max-width: min(440px, calc(100vw - 120px));
+    transition: opacity 0.18s ease, transform 0.18s ease;
 }
 
-.gtfs-route-banner.hidden {
+.gtfs-route-pill.hidden {
     display: none;
 }
 
-.gtfs-route-banner-main {
+.gtfs-route-pill-text {
     display: flex;
-    align-items: center;
-    gap: 10px;
+    flex-direction: column;
     min-width: 0;
 }
 
-.gtfs-route-banner-text {
-    min-width: 0;
-}
-
-.gtfs-route-banner-title {
-    font-size: 13px;
+.gtfs-route-pill-title {
+    font-size: 12.5px;
     font-weight: 700;
     color: var(--text-main);
     white-space: nowrap;
@@ -559,61 +555,92 @@ body {
     text-overflow: ellipsis;
 }
 
-.gtfs-route-banner-meta {
-    font-size: 11px;
+.gtfs-route-pill-meta {
+    font-size: 10.5px;
     color: var(--text-muted);
-    margin-top: 1px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
-.gtfs-route-banner-actions {
+.gtfs-route-pill-actions,
+.gtfs-inline-route-actions {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
     flex-shrink: 0;
 }
 
-.gtfs-banner-btn {
+.gtfs-icon-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: 1px solid #dbeafe;
     background: #eff6ff;
     color: #1d4ed8;
-    border: 1px solid #bfdbfe;
-    border-radius: 8px;
-    min-height: 44px;
-    padding: 0 12px;
-    font-size: 12px;
-    font-weight: 600;
     cursor: pointer;
     touch-action: manipulation;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    transition: background 0.15s ease;
+    transition: background 0.15s ease, color 0.15s ease;
 }
 
-.gtfs-banner-btn:hover {
+.gtfs-icon-btn:hover {
     background: #dbeafe;
 }
 
-.gtfs-banner-close {
-    background: transparent;
-    border: none;
-    color: var(--text-muted);
-    font-size: 22px;
-    line-height: 1;
-    min-width: 44px;
-    min-height: 44px;
-    width: 44px;
-    height: 44px;
-    border-radius: 8px;
-    cursor: pointer;
-    touch-action: manipulation;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
+.gtfs-icon-btn-close {
+    border-color: #e2e8f0;
+    background: #f8fafc;
+    color: #475569;
 }
 
-.gtfs-banner-close:hover {
-    background: rgba(15, 23, 42, 0.08);
-    color: var(--text-main);
+.gtfs-icon-btn-close:hover {
+    background: #e2e8f0;
+    color: #0f172a;
+}
+
+/* Kompaktowy pasek aktywnego wariantu wbudowany bezpośrednio w kartę przystanku */
+.gtfs-inline-route-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 12px 7px 16px;
+    background: #f1f5f9;
+    border-bottom: 1px solid #e2e8f0;
+}
+
+.gtfs-inline-route-bar.hidden {
+    display: none;
+}
+
+.gtfs-inline-route-info {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+}
+
+.gtfs-inline-route-text {
+    min-width: 0;
+}
+
+.gtfs-inline-route-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #0f172a;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.gtfs-inline-route-meta {
+    font-size: 10.5px;
+    color: #64748b;
+    margin-top: 1px;
 }
 
 /* Popup przystankowy w stylu Google Maps */
@@ -712,6 +739,30 @@ body {
 
 .gtfs-line-badge.bus {
     background: #1d4ed8;
+}
+
+.gtfs-line-filter-btn {
+    border: 1.5px solid transparent;
+    cursor: pointer;
+    font-family: inherit;
+    touch-action: manipulation;
+    min-height: 28px;
+    padding: 0 9px;
+    transition: opacity 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
+}
+
+.gtfs-line-filter-btn:hover {
+    filter: brightness(1.08);
+}
+
+.gtfs-line-filter-btn.selected {
+    border-color: #0f172a;
+    box-shadow: 0 0 0 2px rgba(15, 23, 42, 0.22);
+    transform: translateY(-1px);
+}
+
+.gtfs-line-filter-btn.dimmed {
+    opacity: 0.34;
 }
 
 .gtfs-popup-section-bar {
@@ -946,6 +997,20 @@ body {
         padding: 10px 16px;
     }
 
+    .gtfs-line-filter-btn {
+        min-height: 36px;
+        min-width: 36px;
+        padding: 0 11px;
+        font-size: 12.5px;
+    }
+
+    .gtfs-icon-btn {
+        width: 44px;
+        height: 44px;
+        min-width: 44px;
+        min-height: 44px;
+    }
+
     .legend-row {
         min-height: 44px;
         touch-action: manipulation;
@@ -957,21 +1022,13 @@ body {
         touch-action: manipulation;
     }
 
-    .gtfs-route-banner {
-        bottom: 84px;
-        left: 12px;
-        right: 12px;
-        max-width: none;
-        padding: 8px 10px;
-    }
-
-    /* Gdy Bottom Sheet jest otwarty, przenieś baner trasy na górę, by nie był zasłonięty */
-    body.gtfs-sheet-open .gtfs-route-banner {
+    .gtfs-route-pill {
         top: 12px;
-        bottom: auto;
         left: 12px;
         right: 58px;
-        z-index: 31;
+        transform: none;
+        max-width: none;
+        padding: 4px 6px 4px 10px;
     }
 
     body.gtfs-sheet-open .fab-filters {

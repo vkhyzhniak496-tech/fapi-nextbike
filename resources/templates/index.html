@@ -6,7 +6,7 @@
     <title>Warszawa - Infrastruktura rowerowa, tramwaje i GTFS</title>
     <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
     <link href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" rel="stylesheet" />
-    <link rel="stylesheet" href="/static/css/styles.css?v=5.1">
+    <link rel="stylesheet" href="/static/css/styles.css?v=5.2">
 </head>
 <body>
     <div id="info-box" class="glass-panel">
@@ -21,17 +21,27 @@
         </div>
     </div>
 
-    <div id="gtfs-route-banner" class="glass-panel gtfs-route-banner hidden" role="status" aria-live="polite">
-        <div class="gtfs-route-banner-main">
-            <span id="gtfs-route-badge" class="gtfs-line-badge"></span>
-            <div class="gtfs-route-banner-text">
-                <div id="gtfs-route-title" class="gtfs-route-banner-title"></div>
-                <div id="gtfs-route-meta" class="gtfs-route-banner-meta"></div>
-            </div>
+    <div id="gtfs-route-pill" class="glass-panel gtfs-route-pill hidden" role="status" aria-live="polite">
+        <span id="gtfs-pill-badge" class="gtfs-line-badge"></span>
+        <div class="gtfs-route-pill-text">
+            <span id="gtfs-pill-title" class="gtfs-route-pill-title"></span>
+            <span id="gtfs-pill-meta" class="gtfs-route-pill-meta"></span>
         </div>
-        <div class="gtfs-route-banner-actions">
-            <button id="btn-gtfs-fit-route" class="gtfs-banner-btn" type="button" title="Dopasuj mapę do całej trasy">Dopasuj</button>
-            <button id="btn-gtfs-clear-route" class="gtfs-banner-close" type="button" aria-label="Ukryj trasę">&times;</button>
+        <div class="gtfs-route-pill-actions">
+            <button id="btn-gtfs-pill-fit" class="gtfs-icon-btn" type="button" title="Dopasuj widok do trasy" aria-label="Dopasuj widok do trasy">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="15 3 21 3 21 9"></polyline>
+                    <polyline points="9 21 3 21 3 15"></polyline>
+                    <line x1="21" y1="3" x2="14" y2="10"></line>
+                    <line x1="3" y1="21" x2="10" y2="14"></line>
+                </svg>
+            </button>
+            <button id="btn-gtfs-pill-clear" class="gtfs-icon-btn gtfs-icon-btn-close" type="button" title="Wyczyść trasę" aria-label="Wyczyść trasę">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="18" y1="6" x2="6" y2="18"></line>
+                    <line x1="6" y1="6" x2="18" y2="18"></line>
+                </svg>
+            </button>
         </div>
     </div>
 
@@ -112,6 +122,6 @@
 
     <div id="map"></div>
 
-    <script src="/static/js/app.js?v=5.1"></script>
+    <script src="/static/js/app.js?v=5.2"></script>
 </body>
 </html>

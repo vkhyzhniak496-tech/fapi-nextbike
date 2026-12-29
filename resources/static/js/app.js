@@ -11,15 +11,41 @@ const FILTER_RULES = {
 
 const TOUCH_SHEET_MQ = window.matchMedia('(max-width: 768px), (pointer: coarse)');
 
+const ICON_FIT_SVG = `
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="15 3 21 3 21 9"></polyline>
+        <polyline points="9 21 3 21 3 15"></polyline>
+        <line x1="21" y1="3" x2="14" y2="10"></line>
+        <line x1="3" y1="21" x2="10" y2="14"></line>
+    </svg>
+`;
+
+const ICON_CLEAR_SVG = `
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+        <line x1="18" y1="6" x2="6" y2="18"></line>
+        <line x1="6" y1="6" x2="18" y2="18"></line>
+    </svg>
+`;
+
 let selectedWayId = null;
 let selectedStopTag = null;
 let activeRouteKey = null;
+let activeRouteData = null;
 let activeRouteBounds = null;
 let activeStopPopup = null;
+let activeStopContainer = null;
 let activeSheetRequestId = 0;
+let activeDeparturesCache = [];
+let activeCalendarStatus = true;
+const selectedLineFilters = new Set();
 
 function useBottomSheet() {
     return TOUCH_SHEET_MQ.matches;
+}
+
+function isStopCardOpen() {
+    const sheetOpen = document.getElementById('gtfs-stop-sheet')?.classList.contains('open') ?? false;
+    return Boolean(activeStopPopup || sheetOpen);
 }
 
 function escapeHtml(value) {
@@ -86,6 +112,89 @@ function setSelectedStop(map, stopTag) {
     }
 }
 
+function formatRouteMeta(shapeData) {
+    const stopsCnt = Array.isArray(shapeData.stops) ? shapeData.stops.length : 0;
+    const lenKm = shapeData.length_m ? `${(shapeData.length_m / 1000).toFixed(1)} km` : '';
+    const lastOffsetMin = stopsCnt > 0
+        ? Math.round((shapeData.stops[stopsCnt - 1].sched_offset_sec || 0) / 60)
+        : 0;
+    return [
+        `${stopsCnt} przyst.`,
+        lenKm,
+        lastOffsetMin > 0 ? `~${lastOffsetMin} min` : ''
+    ].filter(Boolean).join(' • ');
+}
+
+function fitToActiveRoute(map) {
+    if (!activeRouteBounds) return;
+    const bottomPad = document.body.classList.contains('gtfs-sheet-open') ? 260 : 64;
+    map.fitBounds(activeRouteBounds, {
+        padding: { top: 80, right: 48, bottom: bottomPad, left: 48 },
+        maxZoom: 15,
+        duration: 700,
+    });
+}
+
+function syncRoutePreviewUI(map) {
+    const pill = document.getElementById('gtfs-route-pill');
+    const inlineBar = activeStopContainer?.querySelector('.gtfs-inline-route-bar') ?? null;
+    const cardOpen = isStopCardOpen() && Boolean(inlineBar);
+
+    if (!activeRouteData) {
+        pill?.classList.add('hidden');
+        if (inlineBar) {
+            inlineBar.classList.add('hidden');
+            inlineBar.innerHTML = '';
+        }
+        return;
+    }
+
+    const tCls = activeRouteData.transport_type === 'tram' ? 'tram' : 'bus';
+    const metaText = formatRouteMeta(activeRouteData);
+
+    if (cardOpen && inlineBar) {
+        // Wariant aktywny widoczny wewnątrz karty -> ukryj górną pigułkę (brak powielania)
+        pill?.classList.add('hidden');
+
+        inlineBar.innerHTML = `
+            <div class="gtfs-inline-route-info">
+                <span class="gtfs-line-badge ${tCls}">${escapeHtml(activeRouteData.line)}</span>
+                <div class="gtfs-inline-route-text">
+                    <div class="gtfs-inline-route-title">→ ${escapeHtml(activeRouteData.headsign)}</div>
+                    <div class="gtfs-inline-route-meta">${escapeHtml(metaText)}</div>
+                </div>
+            </div>
+            <div class="gtfs-inline-route-actions">
+                <button type="button" class="gtfs-icon-btn js-gtfs-inline-fit" title="Dopasuj widok do trasy" aria-label="Dopasuj widok do trasy">${ICON_FIT_SVG}</button>
+                <button type="button" class="gtfs-icon-btn gtfs-icon-btn-close js-gtfs-inline-clear" title="Wyczyść trasę" aria-label="Wyczyść trasę">${ICON_CLEAR_SVG}</button>
+            </div>
+        `;
+        inlineBar.classList.remove('hidden');
+
+        inlineBar.querySelector('.js-gtfs-inline-fit')?.addEventListener('click', () => {
+            fitToActiveRoute(map);
+        });
+        inlineBar.querySelector('.js-gtfs-inline-clear')?.addEventListener('click', () => {
+            clearHighlightedRoute(map);
+        });
+        return;
+    }
+
+    // Karta zamknięta -> pokaż jedną smukłą pigułkę na górze ekranu
+    if (pill) {
+        const badge = document.getElementById('gtfs-pill-badge');
+        const title = document.getElementById('gtfs-pill-title');
+        const meta = document.getElementById('gtfs-pill-meta');
+        if (badge) {
+            badge.textContent = activeRouteData.line;
+            badge.className = `gtfs-line-badge ${tCls}`;
+        }
+        if (title) title.textContent = `→ ${activeRouteData.headsign}`;
+        if (meta) meta.textContent = metaText;
+        pill.classList.remove('hidden');
+    }
+}
+
 function closeStopSheet(map) {
     const sheet = document.getElementById('gtfs-stop-sheet');
     if (sheet) {
@@ -93,8 +202,14 @@ function closeStopSheet(map) {
         sheet.setAttribute('aria-hidden', 'true');
     }
     document.body.classList.remove('gtfs-sheet-open');
-    if (map && !activeStopPopup) {
-        setSelectedStop(map, null);
+    if (!activeStopPopup) {
+        activeStopContainer = null;
+        if (map) {
+            setSelectedStop(map, null);
+        }
+    }
+    if (map) {
+        syncRoutePreviewUI(map);
     }
 }
 
@@ -103,47 +218,23 @@ function closeStopUI(map) {
         activeStopPopup.remove();
         activeStopPopup = null;
     }
+    activeStopContainer = null;
     closeStopSheet(map);
 }
 
 function clearHighlightedRoute(map) {
     activeRouteKey = null;
+    activeRouteData = null;
     activeRouteBounds = null;
 
     const emptyFc = { type: 'FeatureCollection', features: [] };
     map.getSource('gtfs-selected-route')?.setData(emptyFc);
     map.getSource('gtfs-selected-route-stops')?.setData(emptyFc);
 
-    document.getElementById('gtfs-route-banner')?.classList.add('hidden');
     document.querySelectorAll('.gtfs-departure-row.active').forEach(el => {
         el.classList.remove('active');
     });
-}
-
-function updateRouteBanner(shapeData) {
-    const banner = document.getElementById('gtfs-route-banner');
-    const badge = document.getElementById('gtfs-route-badge');
-    const title = document.getElementById('gtfs-route-title');
-    const meta = document.getElementById('gtfs-route-meta');
-    if (!banner || !badge || !title || !meta) return;
-
-    badge.textContent = shapeData.line;
-    badge.className = `gtfs-line-badge ${shapeData.transport_type === 'tram' ? 'tram' : 'bus'}`;
-    title.textContent = `Kierunek: ${shapeData.headsign}`;
-
-    const stopsCnt = Array.isArray(shapeData.stops) ? shapeData.stops.length : 0;
-    const lenKm = shapeData.length_m ? `${(shapeData.length_m / 1000).toFixed(1)} km` : '';
-    const lastOffsetMin = stopsCnt > 0
-        ? Math.round((shapeData.stops[stopsCnt - 1].sched_offset_sec || 0) / 60)
-        : 0;
-    const parts = [
-        `${stopsCnt} przystanków`,
-        lenKm,
-        lastOffsetMin > 0 ? `~${lastOffsetMin} min` : ''
-    ].filter(Boolean);
-    meta.textContent = parts.join(' • ');
-
-    banner.classList.remove('hidden');
+    syncRoutePreviewUI(map);
 }
 
 async function highlightGtfsVariant(map, line, shapeId, clickedStopTag) {
@@ -206,8 +297,9 @@ async function highlightGtfsVariant(map, line, shapeId, clickedStopTag) {
     coords.forEach(c => bounds.extend(c));
     activeRouteBounds = coords.length > 0 ? bounds : null;
     activeRouteKey = routeKey;
+    activeRouteData = data;
 
-    updateRouteBanner(data);
+    syncRoutePreviewUI(map);
     return true;
 }
 
@@ -225,7 +317,7 @@ function buildStopCardHtml(props) {
 
     const badgesHtml = lines.map(line => {
         const cls = tramSet.has(line) ? 'tram' : (ttype === 'tram' ? 'tram' : 'bus');
-        return `<span class="gtfs-line-badge ${cls}">${escapeHtml(line)}</span>`;
+        return `<button type="button" class="gtfs-line-badge gtfs-line-filter-btn ${cls}" data-filter-line="${escapeHtml(line)}" aria-pressed="false" title="Filtruj odjazdy linii ${escapeHtml(line)}">${escapeHtml(line)}</button>`;
     }).join('');
 
     return `
@@ -236,23 +328,112 @@ function buildStopCardHtml(props) {
                     <h3 class="gtfs-popup-title">${label}</h3>
                 </div>
                 <div class="gtfs-popup-subtitle">${formatStopTypeLabel(ttype)} • kod ${escapeHtml(props.stop_tag)}</div>
-                <div class="gtfs-lines-strip">${badgesHtml}</div>
+                <div class="gtfs-lines-strip" role="group" aria-label="Filtruj linie">${badgesHtml}</div>
             </div>
+            <div class="gtfs-inline-route-bar hidden" role="status" aria-live="polite"></div>
             <div class="gtfs-popup-section-bar">
-                <span>Najbliższe odjazdy</span>
+                <span class="gtfs-section-label">Najbliższe odjazdy</span>
                 <span class="gtfs-popup-clock-now">Europe/Warsaw</span>
             </div>
             <div class="gtfs-departures-list">
                 <div class="gtfs-popup-state">Ładowanie planowanych odjazdów…</div>
             </div>
-            <div class="gtfs-popup-footer-hint">Kliknij wiersz odjazdu, aby podświetlić trasę wariantu</div>
+            <div class="gtfs-popup-footer-hint">Kliknij linię, aby filtrować • kliknij odjazd, aby pokazać trasę</div>
         </div>
     `;
 }
 
-async function populateStopDepartures(map, containerEl, stopTag, requestId) {
+function updateLineFilterButtonsUI(containerEl) {
+    if (!containerEl) return;
+    const hasFilter = selectedLineFilters.size > 0;
+    containerEl.querySelectorAll('.gtfs-line-filter-btn').forEach(btn => {
+        const line = btn.dataset.filterLine;
+        const isSelected = selectedLineFilters.has(line);
+        btn.classList.toggle('selected', isSelected);
+        btn.classList.toggle('dimmed', hasFilter && !isSelected);
+        btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+    });
+
+    const sectionLabel = containerEl.querySelector('.gtfs-section-label');
+    if (sectionLabel) {
+        sectionLabel.textContent = hasFilter
+            ? `Odjazdy (${Array.from(selectedLineFilters).join(', ')})`
+            : 'Najbliższe odjazdy';
+    }
+}
+
+function renderDeparturesList(map, containerEl, stopTag, departures) {
+    const listEl = containerEl?.querySelector('.gtfs-departures-list');
+    if (!listEl) return;
+
+    const filtered = selectedLineFilters.size > 0
+        ? departures.filter(d => selectedLineFilters.has(d.line))
+        : departures;
+
+    if (filtered.length === 0) {
+        let msg = 'Brak planowanych odjazdów w najbliższych 3 godzinach.';
+        if (!activeCalendarStatus) {
+            msg = 'Brak aktywnego rozkładu dla dzisiejszej daty (zaktualizuj paczkę GTFS).';
+        } else if (selectedLineFilters.size > 0) {
+            msg = `Brak odjazdów wybranych linii (${Array.from(selectedLineFilters).join(', ')}) w najbliższych 3 godzinach.`;
+        }
+        listEl.innerHTML = `<div class="gtfs-popup-state">${escapeHtml(msg)}</div>`;
+        return;
+    }
+
+    listEl.innerHTML = filtered.map(dep => {
+        const tCls = dep.transport_type === 'tram' ? 'tram' : 'bus';
+        const isImminent = dep.in_minutes <= 2;
+        const etaText = dep.in_minutes <= 0 ? 'Teraz' : `za ${dep.in_minutes} min`;
+        const isActive = activeRouteKey === `${dep.line}|${dep.shape_id}`;
+
+        return `
+            <button
+                type="button"
+                class="gtfs-departure-row ${tCls}${isActive ? ' active' : ''}"
+                data-line="${escapeHtml(dep.line)}"
+                data-shape-id="${escapeHtml(dep.shape_id)}"
+            >
+                <div class="gtfs-dep-left">
+                    <span class="gtfs-line-badge ${tCls}">${escapeHtml(dep.line)}</span>
+                    <div style="min-width: 0;">
+                        <div class="gtfs-dep-headsign">${escapeHtml(dep.headsign)}</div>
+                    </div>
+                </div>
+                <div class="gtfs-dep-right">
+                    <div class="gtfs-dep-eta${isImminent ? ' imminent' : ''}">${etaText}</div>
+                    <div class="gtfs-dep-clock">(${escapeHtml(dep.planned_time)})</div>
+                </div>
+            </button>
+        `;
+    }).join('');
+
+    listEl.querySelectorAll('.gtfs-departure-row').forEach(btn => {
+        btn.addEventListener('click', async () => {
+            const line = btn.dataset.line;
+            const shapeId = btn.dataset.shapeId;
+            try {
+                const isShown = await highlightGtfsVariant(map, line, shapeId, stopTag);
+                listEl.querySelectorAll('.gtfs-departure-row.active').forEach(el => {
+                    el.classList.remove('active');
+                });
+                if (isShown) {
+                    btn.classList.add('active');
+                }
+            } catch (err) {
+                console.error('[GTFS] Błąd pobierania trasy wariantu:', err);
+            }
+        });
+    });
+}
+
+async function fetchStopDepartures(map, containerEl, stopTag, requestId) {
     try {
-        const res = await fetch(`/gtfs/stops/${encodeURIComponent(stopTag)}/departures?limit=12`);
+        const params = new URLSearchParams({ limit: '12' });
+        if (selectedLineFilters.size > 0) {
+            params.set('lines', Array.from(selectedLineFilters).join(','));
+        }
+        const res = await fetch(`/gtfs/stops/${encodeURIComponent(stopTag)}/departures?${params.toString()}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
 
@@ -263,62 +444,12 @@ async function populateStopDepartures(map, containerEl, stopTag, requestId) {
             clockEl.textContent = `Stan na ${data.current_time.slice(0, 5)}`;
         }
 
-        const listEl = containerEl.querySelector('.gtfs-departures-list');
-        if (!listEl) return;
-
+        activeCalendarStatus = data.calendar_active !== false;
         const departures = data.departures || [];
-        if (departures.length === 0) {
-            const msg = data.calendar_active === false
-                ? 'Brak aktywnego rozkładu dla dzisiejszej daty (zaktualizuj paczkę GTFS).'
-                : 'Brak planowanych odjazdów w najbliższych 3 godzinach.';
-            listEl.innerHTML = `<div class="gtfs-popup-state">${escapeHtml(msg)}</div>`;
-            return;
+        if (selectedLineFilters.size === 0) {
+            activeDeparturesCache = departures;
         }
-
-        listEl.innerHTML = departures.map(dep => {
-            const tCls = dep.transport_type === 'tram' ? 'tram' : 'bus';
-            const isImminent = dep.in_minutes <= 2;
-            const etaText = dep.in_minutes <= 0 ? 'Teraz' : `za ${dep.in_minutes} min`;
-            const isActive = activeRouteKey === `${dep.line}|${dep.shape_id}`;
-
-            return `
-                <button
-                    type="button"
-                    class="gtfs-departure-row ${tCls}${isActive ? ' active' : ''}"
-                    data-line="${escapeHtml(dep.line)}"
-                    data-shape-id="${escapeHtml(dep.shape_id)}"
-                >
-                    <div class="gtfs-dep-left">
-                        <span class="gtfs-line-badge ${tCls}">${escapeHtml(dep.line)}</span>
-                        <div style="min-width: 0;">
-                            <div class="gtfs-dep-headsign">${escapeHtml(dep.headsign)}</div>
-                        </div>
-                    </div>
-                    <div class="gtfs-dep-right">
-                        <div class="gtfs-dep-eta${isImminent ? ' imminent' : ''}">${etaText}</div>
-                        <div class="gtfs-dep-clock">(${escapeHtml(dep.planned_time)})</div>
-                    </div>
-                </button>
-            `;
-        }).join('');
-
-        listEl.querySelectorAll('.gtfs-departure-row').forEach(btn => {
-            btn.addEventListener('click', async () => {
-                const line = btn.dataset.line;
-                const shapeId = btn.dataset.shapeId;
-                try {
-                    const isShown = await highlightGtfsVariant(map, line, shapeId, stopTag);
-                    listEl.querySelectorAll('.gtfs-departure-row.active').forEach(el => {
-                        el.classList.remove('active');
-                    });
-                    if (isShown) {
-                        btn.classList.add('active');
-                    }
-                } catch (err) {
-                    console.error('[GTFS] Błąd pobierania trasy wariantu:', err);
-                }
-            });
-        });
+        renderDeparturesList(map, containerEl, stopTag, departures);
     } catch (err) {
         if (requestId !== activeSheetRequestId) return;
         const listEl = containerEl?.querySelector('.gtfs-departures-list');
@@ -329,10 +460,35 @@ async function populateStopDepartures(map, containerEl, stopTag, requestId) {
     }
 }
 
+function bindLineFilterHandlers(map, containerEl, stopTag) {
+    if (!containerEl) return;
+    containerEl.querySelectorAll('.gtfs-line-filter-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const line = btn.dataset.filterLine;
+            if (!line) return;
+            if (selectedLineFilters.has(line)) {
+                selectedLineFilters.delete(line);
+            } else {
+                selectedLineFilters.add(line);
+            }
+            updateLineFilterButtonsUI(containerEl);
+
+            // Natychmiastowe przefiltrowanie bufora + odświeżenie pełnych 12 wyników z API
+            renderDeparturesList(map, containerEl, stopTag, activeDeparturesCache);
+            const nextReqId = ++activeSheetRequestId;
+            fetchStopDepartures(map, containerEl, stopTag, nextReqId);
+        });
+    });
+}
+
 async function openGtfsStopCard(map, feature, lngLat) {
     const props = feature.properties;
     const stopTag = props.stop_tag;
     const requestId = ++activeSheetRequestId;
+
+    selectedLineFilters.clear();
+    activeDeparturesCache = [];
+    activeCalendarStatus = true;
 
     setSelectedTrack(map, null);
     setSelectedStop(map, stopTag);
@@ -349,11 +505,14 @@ async function openGtfsStopCard(map, feature, lngLat) {
         if (!sheet || !body) return;
 
         body.innerHTML = buildStopCardHtml(props);
+        activeStopContainer = body;
         sheet.classList.add('open');
         sheet.setAttribute('aria-hidden', 'false');
         document.body.classList.add('gtfs-sheet-open');
 
-        await populateStopDepartures(map, body, stopTag, requestId);
+        bindLineFilterHandlers(map, body, stopTag);
+        syncRoutePreviewUI(map);
+        await fetchStopDepartures(map, body, stopTag, requestId);
         return;
     }
 
@@ -372,6 +531,7 @@ async function openGtfsStopCard(map, feature, lngLat) {
         .addTo(map);
 
     activeStopPopup = popup;
+    activeStopContainer = popup.getElement();
 
     popup.on('close', () => {
         if (selectedStopTag === stopTag) {
@@ -379,10 +539,14 @@ async function openGtfsStopCard(map, feature, lngLat) {
         }
         if (activeStopPopup === popup) {
             activeStopPopup = null;
+            activeStopContainer = null;
         }
+        syncRoutePreviewUI(map);
     });
 
-    await populateStopDepartures(map, popup.getElement(), stopTag, requestId);
+    bindLineFilterHandlers(map, activeStopContainer, stopTag);
+    syncRoutePreviewUI(map);
+    await fetchStopDepartures(map, activeStopContainer, stopTag, requestId);
 }
 
 function setupLayers(map) {
@@ -588,7 +752,6 @@ function setupLayers(map) {
         },
     });
 
-    // Kliknięcie / tapnięcie w strefę dotykową słupka GTFS -> popup (desktop) lub Bottom Sheet (mobile/touch)
     map.on('click', 'gtfs-stops-hit', (e) => {
         const feat = pickNearestFeature(e.features, e.lngLat);
         if (!feat) return;
@@ -759,18 +922,11 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('filter-trams')?.addEventListener('change', () => toggleTramTracks(map));
     document.getElementById('filter-gtfs-stops')?.addEventListener('change', () => toggleGtfsStops(map));
 
-    document.getElementById('btn-gtfs-clear-route')?.addEventListener('click', () => {
-        clearHighlightedRoute(map);
+    document.getElementById('btn-gtfs-pill-fit')?.addEventListener('click', () => {
+        fitToActiveRoute(map);
     });
-    document.getElementById('btn-gtfs-fit-route')?.addEventListener('click', () => {
-        if (activeRouteBounds) {
-            const bottomPad = document.body.classList.contains('gtfs-sheet-open') ? 260 : 60;
-            map.fitBounds(activeRouteBounds, {
-                padding: { top: 80, right: 48, bottom: bottomPad, left: 48 },
-                maxZoom: 15,
-                duration: 700
-            });
-        }
+    document.getElementById('btn-gtfs-pill-clear')?.addEventListener('click', () => {
+        clearHighlightedRoute(map);
     });
 
     map.on('load', () => {

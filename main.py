@@ -11,6 +11,7 @@ from config import RESOURCES_DIR
 from core.database import close_db_pool, get_pool, init_db_pool
 from modules.bikes.router import router as bikes_router
 from modules.bikes.worker import bike_history_poller_worker
+from modules.gtfs.loader import gtfs_daily_sync_worker
 from modules.gtfs.router import router as gtfs_router
 from modules.infrastructure.router import router as infra_router
 
@@ -27,7 +28,8 @@ async def lifespan(app: FastAPI):
     await init_db_pool()
 
     bikes_task = asyncio.create_task(bike_history_poller_worker())
-    all_tasks = [bikes_task]
+    gtfs_task = asyncio.create_task(gtfs_daily_sync_worker())
+    all_tasks = [bikes_task, gtfs_task]
 
     try:
         yield

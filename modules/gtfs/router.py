@@ -8,7 +8,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Response
 from pydantic import BaseModel
 
 from core.database import get_pool
-from modules.gtfs.loader import get_gtfs_stats, get_sync_state, sync_gtfs_data
+from modules.gtfs.loader import get_gtfs_stats, get_sync_state, sync_gtfs_to_postgis
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +24,7 @@ class GtfsSyncRequest(BaseModel):
 
 async def _run_sync_background(force_download: bool) -> None:
     try:
-        await sync_gtfs_data(force_download=force_download, ensure_schema=True)
+        await sync_gtfs_to_postgis(force_download=force_download, ensure_schema=True)
     except Exception as exc:
         logger.error("[GTFS] Synchronizacja w tle zakończona błędem: %s", exc)
 
@@ -56,7 +56,7 @@ async def trigger_gtfs_sync(
             "force_download": force_download,
         }
 
-    result = await sync_gtfs_data(force_download=force_download, ensure_schema=True)
+    result = await sync_gtfs_to_postgis(force_download=force_download, ensure_schema=True)
     return result
 
 
@@ -159,11 +159,13 @@ async def get_stop_departures(
     stop_tag: str,
     limit: int = Query(12, ge=1, le=50),
     window_min: int = Query(180, ge=15, le=720),
+    lines: Optional[str] = Query(None, description="Opcjonalny filtr linii rozdzielonych przecinkiem, np. 16,116"),
 ):
     """
     Zwraca najbliższe planowane odjazdy ze słupka w czasie Europe/Warsaw
-    (okno od -1 min do +window_min), uwzględniając zarówno dzisiejsze service_id,
-    jak i wczorajsze kursy po północy (departure_sec >= 86400) oraz przejście na kolejną dobę.
+    bezpośrednio z gtfs_stop_departures (bez JOIN-ów): dzisiejsza data dla
+    departure_sec < 86400 (oraz przejścia przez północ) i wczorajsza dla
+    departure_sec >= 86400.
     """
     now_waw = datetime.now(WARSAW_TZ)
     today = now_waw.date()
@@ -171,6 +173,7 @@ async def get_stop_departures(
     tomorrow = today + timedelta(days=1)
     now_sec = now_waw.hour * 3600 + now_waw.minute * 60 + now_waw.second
     window_sec = window_min * 60
+    line_filter = [x.strip() for x in lines.split(",") if x.strip()] if lines else None
 
     pool = get_pool()
     async with pool.acquire() as conn:
@@ -190,64 +193,75 @@ async def get_stop_departures(
         if not stop_info:
             raise HTTPException(status_code=404, detail=f"Nie znaleziono słupka '{stop_tag}'.")
 
-        has_calendar = await conn.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM gtfs_kalendarz WHERE service_date IN ($1, $2));",
-            today,
-            yesterday,
-        )
-
         rows = await conn.fetch(
             """
-            WITH svc AS (
-                SELECT service_id, service_date
-                FROM gtfs_kalendarz
-                WHERE service_date IN ($2, $3, $6)
-            ),
-            candidate_departures AS (
-                -- Dzisiejsza doba komunikacyjna
+            WITH candidate_departures AS (
+                -- Dzisiejsza data (departure_sec < 86400)
                 SELECT
-                    m.line,
-                    m.transport_type,
-                    m.headsign,
-                    m.shape_id,
-                    m.planned_time,
-                    (m.departure_sec - $4) AS rel_sec
-                FROM mv_gtfs_stop_departures m
-                JOIN svc ON svc.service_id = m.service_id AND svc.service_date = $2
-                WHERE m.stop_tag = $1
-                  AND m.departure_sec BETWEEN ($4 - 60) AND ($4 + $5)
+                    d.line,
+                    d.transport_type,
+                    d.headsign,
+                    d.shape_id,
+                    d.planned_time,
+                    (d.departure_sec - $4) AS rel_sec
+                FROM gtfs_stop_departures d
+                WHERE d.stop_tag = $1
+                  AND d.service_date = $2
+                  AND d.departure_sec < 86400
+                  AND d.departure_sec BETWEEN ($4 - 60) AND ($4 + $5)
+                  AND ($8::text[] IS NULL OR d.line = ANY($8::text[]))
 
                 UNION ALL
 
-                -- Wczorajsze kursy po północy (departure_sec >= 86400)
+                -- Dzisiejsza data po północy (gdy okno +window_sec przekracza 24:00)
                 SELECT
-                    m.line,
-                    m.transport_type,
-                    m.headsign,
-                    m.shape_id,
-                    m.planned_time,
-                    ((m.departure_sec - 86400) - $4) AS rel_sec
-                FROM mv_gtfs_stop_departures m
-                JOIN svc ON svc.service_id = m.service_id AND svc.service_date = $3
-                WHERE m.stop_tag = $1
-                  AND m.departure_sec >= 86400
-                  AND m.departure_sec BETWEEN ($4 + 86400 - 60) AND ($4 + 86400 + $5)
-
-                UNION ALL
-
-                -- Kursy z kolejnej doby, gdy okno +window_sec przekracza północ
-                SELECT
-                    m.line,
-                    m.transport_type,
-                    m.headsign,
-                    m.shape_id,
-                    m.planned_time,
-                    ((m.departure_sec + 86400) - $4) AS rel_sec
-                FROM mv_gtfs_stop_departures m
-                JOIN svc ON svc.service_id = m.service_id AND svc.service_date = $6
-                WHERE m.stop_tag = $1
+                    d.line,
+                    d.transport_type,
+                    d.headsign,
+                    d.shape_id,
+                    d.planned_time,
+                    (d.departure_sec - $4) AS rel_sec
+                FROM gtfs_stop_departures d
+                WHERE d.stop_tag = $1
+                  AND d.service_date = $2
                   AND ($4 + $5) >= 86400
-                  AND m.departure_sec BETWEEN 0 AND (($4 + $5) - 86400)
+                  AND d.departure_sec >= 86400
+                  AND d.departure_sec <= ($4 + $5)
+                  AND ($8::text[] IS NULL OR d.line = ANY($8::text[]))
+
+                UNION ALL
+
+                -- Wczorajsza data dla kursów po północy (departure_sec >= 86400)
+                SELECT
+                    d.line,
+                    d.transport_type,
+                    d.headsign,
+                    d.shape_id,
+                    d.planned_time,
+                    ((d.departure_sec - 86400) - $4) AS rel_sec
+                FROM gtfs_stop_departures d
+                WHERE d.stop_tag = $1
+                  AND d.service_date = $3
+                  AND d.departure_sec >= 86400
+                  AND d.departure_sec BETWEEN ($4 + 86400 - 60) AND ($4 + 86400 + $5)
+                  AND ($8::text[] IS NULL OR d.line = ANY($8::text[]))
+
+                UNION ALL
+
+                -- Kolejna data (gdy okno +window_sec przekracza północ)
+                SELECT
+                    d.line,
+                    d.transport_type,
+                    d.headsign,
+                    d.shape_id,
+                    d.planned_time,
+                    ((d.departure_sec + 86400) - $4) AS rel_sec
+                FROM gtfs_stop_departures d
+                WHERE d.stop_tag = $1
+                  AND d.service_date = $6
+                  AND ($4 + $5) >= 86400
+                  AND d.departure_sec BETWEEN 0 AND (($4 + $5) - 86400)
+                  AND ($8::text[] IS NULL OR d.line = ANY($8::text[]))
             )
             SELECT
                 line,
@@ -270,7 +284,26 @@ async def get_stop_departures(
             window_sec,
             tomorrow,
             limit,
+            line_filter,
         )
+
+        if rows:
+            has_calendar = True
+        else:
+            has_calendar = await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM gtfs_stop_departures
+                    WHERE stop_tag = $1
+                      AND service_date IN ($2, $3)
+                    LIMIT 1
+                );
+                """,
+                stop_tag,
+                today,
+                yesterday,
+            )
 
     departures = [
         {

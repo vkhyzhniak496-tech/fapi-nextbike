@@ -190,78 +190,32 @@ COMMENT ON TABLE ztm_linia_przystanek IS
 
 
 -- -----------------------------------------------------------------------------
--- 5. Kalendarz obowiązywania rozkładów (z calendar_dates.txt, exception_type = 1)
+-- Usunięcie wcześniejszych tabel pośrednich i widoku zmaterializowanego
 -- -----------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS gtfs_kalendarz (
-    service_id    TEXT NOT NULL,
-    service_date  DATE NOT NULL,
-    PRIMARY KEY (service_id, service_date)
+DROP MATERIALIZED VIEW IF EXISTS mv_gtfs_stop_departures CASCADE;
+DROP TABLE IF EXISTS gtfs_odjazdy CASCADE;
+DROP TABLE IF EXISTS gtfs_kalendarz CASCADE;
+
+
+-- -----------------------------------------------------------------------------
+-- 5. Zdenormalizowana, lekka tabela docelowa planowanych odjazdów per data
+--    Łączy dane z calendar_dates.txt, trips.txt i stop_times.txt bezpośrednio
+--    w strumieniu parsowania (bez tabel stagingowych i bez JOIN-ów przy odczycie).
+--    departure_sec: sekundy od północy doby komunikacyjnej (>= 86400 po północy).
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS gtfs_stop_departures (
+    stop_tag        TEXT NOT NULL,
+    service_date    DATE NOT NULL,
+    line            TEXT NOT NULL,
+    transport_type  TEXT NOT NULL,
+    headsign        TEXT NOT NULL,
+    shape_id        TEXT NOT NULL,
+    departure_sec   INT NOT NULL CHECK (departure_sec >= 0),
+    planned_time    TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_gtfs_kalendarz_date
-    ON gtfs_kalendarz USING btree (service_date);
+CREATE INDEX IF NOT EXISTS idx_gtfs_stop_departures_lookup
+    ON gtfs_stop_departures USING btree (stop_tag, service_date, departure_sec);
 
-COMMENT ON TABLE gtfs_kalendarz IS
-    'Mapowanie aktywnych service_id na konkretne daty kalendarzowe (z calendar_dates.txt).';
-
-
--- -----------------------------------------------------------------------------
--- 6. Surowe czasy odjazdów (tabela zasilająca dla mv_gtfs_stop_departures)
---    departure_sec: sekundy od północy dnia rozkładowego (wartości >= 86400 dla
---    kursów po północy należących do poprzedniej doby komunikacyjnej).
---    Tabela celowo bez triggerów FK i ciężkich indeksów dla ultraszybkiego COPY.
--- -----------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS gtfs_odjazdy (
-    stop_tag       TEXT NOT NULL,
-    line           TEXT NOT NULL,
-    shape_id       TEXT NOT NULL,
-    service_id     TEXT NOT NULL,
-    departure_sec  INT NOT NULL CHECK (departure_sec >= 0)
-);
-
-ALTER TABLE gtfs_odjazdy
-    DROP CONSTRAINT IF EXISTS gtfs_odjazdy_stop_tag_fkey,
-    DROP CONSTRAINT IF EXISTS fk_gtfs_odjazdy_wariant;
-
-DROP INDEX IF EXISTS idx_gtfs_odjazdy_lookup;
-
-COMMENT ON TABLE gtfs_odjazdy IS
-    'Tabela źródłowa z surowymi czasami odjazdów (sekundy od północy) zasilająca mv_gtfs_stop_departures.';
-
-
--- -----------------------------------------------------------------------------
--- 7. Widok zmaterializowany gotowych odjazdów per (stop_tag, service_id, departure_sec)
---    Wstępnie złączony z gtfs_wariant_trasy i fizycznie posortowany dla szybkich
---    odczytów tablicy przystankowej bez złączeń w locie.
--- -----------------------------------------------------------------------------
-CREATE MATERIALIZED VIEW IF NOT EXISTS mv_gtfs_stop_departures AS
-SELECT DISTINCT
-    o.stop_tag,
-    o.service_id,
-    o.line,
-    wt.transport_type,
-    wt.headsign,
-    o.shape_id,
-    o.departure_sec,
-    LPAD(((o.departure_sec % 86400) / 3600)::text, 2, '0')
-        || ':' ||
-    LPAD(((o.departure_sec % 3600) / 60)::text, 2, '0') AS planned_time
-FROM gtfs_odjazdy o
-JOIN gtfs_wariant_trasy wt
-  ON wt.line = o.line
- AND wt.shape_id = o.shape_id
-ORDER BY
-    o.stop_tag,
-    o.service_id,
-    o.departure_sec,
-    o.line,
-    o.shape_id;
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_mv_gtfs_stop_departures
-    ON mv_gtfs_stop_departures (stop_tag, service_id, departure_sec, line, shape_id);
-
-CREATE INDEX IF NOT EXISTS idx_mv_gtfs_stop_departures_lookup
-    ON mv_gtfs_stop_departures USING btree (stop_tag, service_id, departure_sec);
-
-COMMENT ON MATERIALIZED VIEW mv_gtfs_stop_departures IS
-    'Zmaterializowane, wstępnie złączone i posortowane planowane odjazdy GTFS gotowe do odczytu w API.';
+COMMENT ON TABLE gtfs_stop_departures IS
+    'Gotowe, zdenormalizowane odjazdy GTFS per (stop_tag, service_date, departure_sec) dla szybkich odczytów bez JOIN-ów.';
