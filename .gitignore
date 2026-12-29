@@ -231,3 +231,6 @@ resources/history_cache.json
 resources/*.db
 resources/*.db-wal
 resources/*.db-shm
+
+# Raw GTFS archives and extracted files
+data/gtfs_raw/

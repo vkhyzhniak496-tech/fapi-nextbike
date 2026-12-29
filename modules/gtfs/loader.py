@@ -1,0 +1,973 @@
+import argparse
+import asyncio
+import csv
+import logging
+import statistics
+import sys
+import time
+import zipfile
+from collections import Counter, defaultdict
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import asyncpg
+import httpx
+
+from config import BASE_DIR, HTTP_HEADERS
+from core.database import DATABASE_URL, get_pool
+
+logger = logging.getLogger(__name__)
+
+GTFS_URL = "https://mkuran.pl/gtfs/warsaw.zip"
+GTFS_RAW_DIR = BASE_DIR / "data" / "gtfs_raw"
+GTFS_ZIP_PATH = GTFS_RAW_DIR / "warsaw.zip"
+SCHEMA_PATH = Path(__file__).resolve().parent / "schema_gtfs.sql"
+
+TARGET_BUS_LINES = frozenset({"107", "116", "148", "166", "172", "189", "402", "503"})
+REQUIRED_GTFS_FILES = (
+    "routes.txt",
+    "stops.txt",
+    "trips.txt",
+    "stop_times.txt",
+    "shapes.txt",
+    "calendar_dates.txt",
+)
+
+_SYNC_LOCK = asyncio.Lock()
+_LAST_SYNC_STATE: Dict[str, Any] = {
+    "running": False,
+    "last_started_at": None,
+    "last_finished_at": None,
+    "last_result": None,
+    "last_error": None,
+}
+
+
+def get_sync_state() -> Dict[str, Any]:
+    """Zwraca bieżący stan synchronizacji GTFS w pamięci procesu."""
+    return dict(_LAST_SYNC_STATE)
+
+
+def _parse_gtfs_time_sec(value: str) -> int:
+    """Parsuje czas GTFS HH:MM:SS (w tym wartości >= 24:00:00) na sekundy."""
+    h, m, s = value.strip().split(":")
+    return int(h) * 3600 + int(m) * 60 + int(s)
+
+
+def _is_zip_from_today(zip_path: Path) -> bool:
+    if not zip_path.exists() or zip_path.stat().st_size == 0:
+        return False
+    mtime_date = datetime.fromtimestamp(zip_path.stat().st_mtime).date()
+    return mtime_date == datetime.now().date()
+
+
+def _extracted_files_ready(raw_dir: Path, zip_path: Path) -> bool:
+    if not zip_path.exists():
+        return False
+    zip_mtime = zip_path.stat().st_mtime
+    for fname in REQUIRED_GTFS_FILES:
+        fpath = raw_dir / fname
+        if not fpath.exists() or fpath.stat().st_size == 0:
+            return False
+        if fpath.stat().st_mtime < zip_mtime - 1.0:
+            return False
+    return True
+
+
+def _safe_extract_zip(zip_path: Path, target_dir: Path) -> None:
+    target_resolved = target_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            dest = (target_dir / member.filename).resolve()
+            if target_resolved not in dest.parents and dest != target_resolved:
+                raise ValueError(f"Niebezpieczna ścieżka w archiwum ZIP: {member.filename}")
+        zf.extractall(target_dir)
+
+
+async def ensure_gtfs_files(
+    force_download: bool = False,
+    raw_dir: Path = GTFS_RAW_DIR,
+    url: str = GTFS_URL,
+) -> Dict[str, Any]:
+    """
+    Zapewnia obecność rozpakowanych plików GTFS w data/gtfs_raw/.
+    Używa lokalnego cache, jeśli warsaw.zip pochodzi z dzisiaj i force_download=False.
+    """
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = raw_dir / "warsaw.zip"
+    used_cache = False
+
+    if not force_download and _is_zip_from_today(zip_path):
+        used_cache = True
+        logger.info("[GTFS] Wykorzystuję lokalny cache z dzisiaj: %s", zip_path)
+    else:
+        logger.info("[GTFS] Pobieranie archiwum GTFS z %s ...", url)
+        tmp_path = raw_dir / "warsaw.zip.tmp"
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=httpx.Timeout(connect=30.0, read=180.0, write=30.0, pool=30.0),
+            headers={"User-Agent": HTTP_HEADERS["User-Agent"]},
+        ) as client:
+            async with client.stream("GET", url) as resp:
+                resp.raise_for_status()
+                with tmp_path.open("wb") as out_f:
+                    async for chunk in resp.aiter_bytes(chunk_size=1024 * 256):
+                        out_f.write(chunk)
+        tmp_path.replace(zip_path)
+        logger.info(
+            "[GTFS] Pobrano %s (%.2f MB)",
+            zip_path,
+            zip_path.stat().st_size / (1024 * 1024),
+        )
+
+    if force_download or not _extracted_files_ready(raw_dir, zip_path):
+        logger.info("[GTFS] Rozpakowywanie %s -> %s ...", zip_path, raw_dir)
+        await asyncio.to_thread(_safe_extract_zip, zip_path, raw_dir)
+
+    return {
+        "source": "cache" if used_cache else "download",
+        "zip_path": str(zip_path),
+        "raw_dir": str(raw_dir),
+    }
+
+
+def _parse_gtfs_directory(raw_dir: Path) -> Dict[str, Any]:
+    """
+    Parsuje i deduplikuje przefiltrowane pliki GTFS w pamięci:
+    - wszystkie linie tramwajowe (route_type = 0),
+    - wybrane linie autobusowe (route_type = 3, route_short_name IN TARGET_BUS_LINES).
+    """
+    t0_parse = time.perf_counter()
+
+    feed_version: Optional[str] = None
+    feed_info_path = raw_dir / "feed_info.txt"
+    if feed_info_path.exists():
+        with feed_info_path.open("r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            first = next(reader, None)
+            if first:
+                feed_version = first.get("feed_version") or None
+
+    # 1. routes.txt
+    filtered_routes: Dict[str, Tuple[str, str]] = {}  # route_id -> (line, transport_type)
+    with (raw_dir / "routes.txt").open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            rt = row.get("route_type", "").strip()
+            short_name = row.get("route_short_name", "").strip()
+            rid = row["route_id"].strip()
+            if rt == "0":
+                filtered_routes[rid] = (short_name, "tram")
+            elif rt == "3" and short_name in TARGET_BUS_LINES:
+                filtered_routes[rid] = (short_name, "bus")
+
+    # 2. trips.txt
+    # trip_id -> (line, transport_type, shape_id, service_id)
+    filtered_trips: Dict[str, Tuple[str, str, str, str]] = {}
+    variant_dir_counts: Dict[Tuple[str, str], Counter] = defaultdict(Counter)
+    variant_headsigns: Dict[Tuple[str, str], Counter] = defaultdict(Counter)
+    variant_codes: Dict[Tuple[str, str], Counter] = defaultdict(Counter)
+    variant_type: Dict[Tuple[str, str], str] = {}
+    variant_trips_count: Counter = Counter()
+    unique_shapes: set[str] = set()
+    used_service_ids: set[str] = set()
+
+    with (raw_dir / "trips.txt").open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.reader(f)
+        headers = next(reader)
+        idx_trip = headers.index("trip_id")
+        idx_route = headers.index("route_id")
+        idx_service = headers.index("service_id")
+        idx_shape = headers.index("shape_id")
+        idx_headsign = headers.index("trip_headsign")
+        idx_dir = headers.index("direction_id")
+        idx_vcode = headers.index("variant_code") if "variant_code" in headers else -1
+
+        for row in reader:
+            rid = row[idx_route]
+            route_meta = filtered_routes.get(rid)
+            if route_meta is None:
+                continue
+            sid = sys.intern(row[idx_shape].strip())
+            if not sid:
+                continue
+
+            line, ttype = route_meta
+            line = sys.intern(line)
+            service_id = sys.intern(row[idx_service].strip())
+            tid = row[idx_trip]
+            dir_raw = row[idx_dir].strip()
+            dir_id = int(dir_raw) if dir_raw in ("0", "1") else 0
+            hs = row[idx_headsign].strip() or line
+            vcode = row[idx_vcode].strip() if idx_vcode >= 0 else ""
+
+            filtered_trips[tid] = (line, ttype, sid, service_id)
+            unique_shapes.add(sid)
+            used_service_ids.add(service_id)
+
+            vkey = (line, sid)
+            variant_type[vkey] = ttype
+            variant_dir_counts[vkey][dir_id] += 1
+            variant_headsigns[vkey][hs] += 1
+            if vcode:
+                variant_codes[vkey][vcode] += 1
+            variant_trips_count[vkey] += 1
+
+    # 2b. calendar_dates.txt -> (service_id, service_date)
+    kalendarz_rows: List[Tuple[str, date]] = []
+    seen_cal: set[Tuple[str, date]] = set()
+    cal_path = raw_dir / "calendar_dates.txt"
+    if cal_path.exists():
+        with cal_path.open("r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                if row.get("exception_type", "").strip() != "1":
+                    continue
+                svc_id = row["service_id"].strip()
+                if svc_id not in used_service_ids:
+                    continue
+                svc_date = datetime.strptime(row["date"].strip(), "%Y%m%d").date()
+                pair = (svc_id, svc_date)
+                if pair not in seen_cal:
+                    seen_cal.add(pair)
+                    kalendarz_rows.append(pair)
+        kalendarz_rows.sort()
+
+    # Dominujący direction_id (przy remisie mniejszy, dla determinizmu)
+    variant_primary_dir: Dict[Tuple[str, str], int] = {}
+    for vkey, counter in variant_dir_counts.items():
+        variant_primary_dir[vkey] = sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+
+    # 3. stop_times.txt (strumieniowo, indeksowany csv.reader dla szybkości)
+    # trip_id -> list[(seq, stop_id, arrival_sec, departure_sec, dist_km, is_on_demand, no_pickup)]
+    trip_stop_rows: Dict[str, List[Tuple[int, str, int, int, float, bool, bool]]] = defaultdict(list)
+    used_stop_ids: set[str] = set()
+    raw_stop_times_count = 0
+
+    with (raw_dir / "stop_times.txt").open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.reader(f)
+        headers = next(reader)
+        idx_trip = headers.index("trip_id")
+        idx_seq = headers.index("stop_sequence")
+        idx_stop = headers.index("stop_id")
+        idx_arr = headers.index("arrival_time")
+        idx_dep = headers.index("departure_time")
+        idx_pickup = headers.index("pickup_type") if "pickup_type" in headers else -1
+        idx_dropoff = headers.index("drop_off_type") if "drop_off_type" in headers else -1
+        idx_dist = headers.index("shape_dist_traveled") if "shape_dist_traveled" in headers else -1
+
+        for row in reader:
+            tid = row[idx_trip]
+            if tid not in filtered_trips:
+                continue
+            raw_stop_times_count += 1
+            seq = int(row[idx_seq])
+            stop_id = sys.intern(row[idx_stop].strip())
+            arr_sec = _parse_gtfs_time_sec(row[idx_arr])
+            dep_str = row[idx_dep]
+            dep_sec = arr_sec if dep_str == row[idx_arr] else _parse_gtfs_time_sec(dep_str)
+            dist_km = float(row[idx_dist]) if (idx_dist >= 0 and row[idx_dist]) else 0.0
+            pickup_val = row[idx_pickup] if idx_pickup >= 0 else ""
+            dropoff_val = row[idx_dropoff] if idx_dropoff >= 0 else ""
+            on_demand = (pickup_val == "3") or (dropoff_val == "3")
+            no_pickup = pickup_val == "1"
+            used_stop_ids.add(stop_id)
+            trip_stop_rows[tid].append((seq, stop_id, arr_sec, dep_sec, dist_km, on_demand, no_pickup))
+
+    # Agregacja stop_times po (line, shape_id, stop_sequence) + ekstrakcja gtfs_odjazdy
+    lp_stop_id: Dict[Tuple[str, str, int], str] = {}
+    lp_dist_m: Dict[Tuple[str, str, int], float] = {}
+    lp_offsets: Dict[Tuple[str, str, int], List[int]] = defaultdict(list)
+    lp_on_demand: Dict[Tuple[str, str, int], bool] = defaultdict(bool)
+    variant_endpoints: Dict[Tuple[str, str], Tuple[str, str]] = {}
+    raw_odjazdy: List[Tuple[str, str, str, str, int]] = []
+
+    for tid, rows_list in trip_stop_rows.items():
+        rows_list.sort(key=lambda item: item[0])
+        line, _ttype, sid, service_id = filtered_trips[tid]
+        vkey = (line, sid)
+        if vkey not in variant_endpoints:
+            variant_endpoints[vkey] = (rows_list[0][1], rows_list[-1][1])
+        base_sec = rows_list[0][2]
+        last_idx = len(rows_list) - 1
+        for idx_pos, (seq, stop_id, arr_sec, dep_sec, dist_km, on_demand, no_pickup) in enumerate(rows_list):
+            offset_sec = max(0, arr_sec - base_sec)
+            lp_key = (line, sid, seq)
+            if lp_key not in lp_stop_id:
+                lp_stop_id[lp_key] = stop_id
+                lp_dist_m[lp_key] = round(dist_km * 1000.0, 1)
+            lp_offsets[lp_key].append(offset_sec)
+            if on_demand:
+                lp_on_demand[lp_key] = True
+            # Zapisz planowany odjazd (pomijając przystanek końcowy i przystanki bez wsiadania)
+            if idx_pos < last_idx and not no_pickup:
+                raw_odjazdy.append((stop_id, line, sid, service_id, dep_sec))
+
+    del trip_stop_rows  # zwolnij pamięć przed czytaniem shapes.txt
+
+    # 4. stops.txt -> zespoły + słupki
+    zespoly: Dict[str, Tuple[str, Optional[str]]] = {}  # zespol_id -> (nazwa, town_name)
+    slupki: List[Tuple[str, str, str, Optional[str], Optional[str], Optional[int], float, float]] = []
+
+    with (raw_dir / "stops.txt").open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            stop_tag = row["stop_id"].strip()
+            if stop_tag not in used_stop_ids:
+                continue
+
+            if len(stop_tag) >= 6:
+                zespol_id = stop_tag[:4]
+                nr_slupka = row.get("stop_code", "").strip() or stop_tag[4:]
+            else:
+                zespol_id = row.get("parent_station", "").strip() or stop_tag
+                nr_slupka = row.get("stop_code", "").strip() or "00"
+
+            nazwa = row["stop_name"].strip()
+            town_name = row.get("town_name", "").strip() or None
+            street_name = row.get("street_name", "").strip() or None
+            zone_id = row.get("zone_id", "").strip() or None
+            wb_raw = row.get("wheelchair_boarding", "").strip()
+            wheelchair = int(wb_raw) if wb_raw.isdigit() else None
+            lat = float(row["stop_lat"])
+            lon = float(row["stop_lon"])
+
+            if zespol_id not in zespoly:
+                zespoly[zespol_id] = (nazwa, town_name)
+
+            slupki.append(
+                (stop_tag, zespol_id, nr_slupka, street_name, zone_id, wheelchair, lon, lat)
+            )
+
+    # 5. shapes.txt -> geometrie LineString WKT (EPSG:4326) + długość [m]
+    shape_points: Dict[str, List[Tuple[int, float, float, float]]] = defaultdict(list)
+    with (raw_dir / "shapes.txt").open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.reader(f)
+        headers = next(reader)
+        idx_sid = headers.index("shape_id")
+        idx_seq = headers.index("shape_pt_sequence")
+        idx_lat = headers.index("shape_pt_lat")
+        idx_lon = headers.index("shape_pt_lon")
+        idx_dist = headers.index("shape_dist_traveled") if "shape_dist_traveled" in headers else -1
+
+        for row in reader:
+            sid = row[idx_sid]
+            if sid not in unique_shapes:
+                continue
+            pt_seq = int(row[idx_seq])
+            lat = float(row[idx_lat])
+            lon = float(row[idx_lon])
+            dist_km = float(row[idx_dist]) if (idx_dist >= 0 and row[idx_dist]) else 0.0
+            shape_points[sid].append((pt_seq, lon, lat, dist_km))
+
+    shape_wkt: Dict[str, str] = {}
+    shape_length_m: Dict[str, Optional[float]] = {}
+    for sid, pts in shape_points.items():
+        pts.sort(key=lambda item: item[0])
+        if len(pts) < 2:
+            continue
+        coords_str = ", ".join(f"{lon} {lat}" for _, lon, lat, _ in pts)
+        shape_wkt[sid] = f"LINESTRING({coords_str})"
+        max_dist = max(p[3] for p in pts)
+        shape_length_m[sid] = round(max_dist * 1000.0, 1) if max_dist > 0 else None
+
+    del shape_points
+
+    # 6. Zbudowanie docelowych list rekordów dla 4 tabel
+    zespoly_rows = [(zid, nazwa, town) for zid, (nazwa, town) in sorted(zespoly.items())]
+
+    warianty_rows: List[Tuple[str, str, str, int, str, Optional[str], bool, Optional[float], int, str]] = []
+    valid_variants: set[Tuple[str, str]] = set()
+    for vkey in sorted(variant_type.keys()):
+        line, sid = vkey
+        wkt = shape_wkt.get(sid)
+        if not wkt:
+            logger.warning("[GTFS] Pominięto wariant (%s, %s) — brak geometrii w shapes.txt", line, sid)
+            continue
+        valid_variants.add(vkey)
+        ttype = variant_type[vkey]
+        dir_id = variant_primary_dir[vkey]
+        headsign = variant_headsigns[vkey].most_common(1)[0][0]
+        vcode = variant_codes[vkey].most_common(1)[0][0] if variant_codes[vkey] else None
+        ep_start, ep_end = variant_endpoints.get(vkey, ("", ""))
+        is_depot = bool(
+            (vcode and (vcode.startswith("TD-") or vcode.startswith("TZ-")))
+            or headsign.lower().startswith("zjazd do zajezdni")
+            or ep_start.startswith("R-")
+            or ep_end.startswith("R-")
+        )
+        length_m = shape_length_m.get(sid)
+        t_cnt = variant_trips_count[vkey]
+        warianty_rows.append(
+            (line, ttype, sid, dir_id, headsign, vcode, is_depot, length_m, t_cnt, wkt)
+        )
+
+    linia_przystanek_rows: List[
+        Tuple[str, str, str, int, int, str, float, int, int, int, bool]
+    ] = []
+    for lp_key in sorted(lp_stop_id.keys()):
+        line, sid, seq = lp_key
+        vkey = (line, sid)
+        if vkey not in valid_variants:
+            continue
+        offs = lp_offsets[lp_key]
+        med_sec = int(round(statistics.median(offs)))
+        min_sec = min(offs)
+        max_sec = max(offs)
+        linia_przystanek_rows.append(
+            (
+                line,
+                variant_type[vkey],
+                sid,
+                variant_primary_dir[vkey],
+                seq,
+                lp_stop_id[lp_key],
+                lp_dist_m[lp_key],
+                med_sec,
+                min_sec,
+                max_sec,
+                bool(lp_on_demand[lp_key]),
+            )
+        )
+
+    valid_stop_tags = {s[0] for s in slupki}
+    odjazdy_rows = [
+        rec for rec in raw_odjazdy
+        if (rec[1], rec[2]) in valid_variants and rec[0] in valid_stop_tags
+    ]
+    del raw_odjazdy
+
+    elapsed = round(time.perf_counter() - t0_parse, 2)
+    logger.info(
+        "[GTFS] Sparsowano w %.2fs: zespoły=%d, słupki=%d, warianty=%d, linia_przystanek=%d, kalendarz=%d, odjazdy=%d (z %d wierszy stop_times)",
+        elapsed,
+        len(zespoly_rows),
+        len(slupki),
+        len(warianty_rows),
+        len(linia_przystanek_rows),
+        len(kalendarz_rows),
+        len(odjazdy_rows),
+        raw_stop_times_count,
+    )
+
+    return {
+        "feed_version": feed_version,
+        "parse_seconds": elapsed,
+        "filtered_routes_count": len(filtered_routes),
+        "filtered_trips_count": len(filtered_trips),
+        "raw_stop_times_count": raw_stop_times_count,
+        "zespoly": zespoly_rows,
+        "slupki": slupki,
+        "warianty": warianty_rows,
+        "linia_przystanek": linia_przystanek_rows,
+        "kalendarz": kalendarz_rows,
+        "odjazdy": odjazdy_rows,
+    }
+
+
+async def apply_gtfs_schema(pool: Optional[asyncpg.Pool] = None) -> None:
+    """Idempotentnie wykonuje DDL z modules/gtfs/schema_gtfs.sql na PostGIS."""
+    db_pool = pool or get_pool()
+    ddl = SCHEMA_PATH.read_text(encoding="utf-8")
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(ddl, timeout=300.0)
+    logger.info("[GTFS] Migracja schematu %s wykonana pomyślnie.", SCHEMA_PATH.name)
+
+
+async def refresh_departures_mv(conn: asyncpg.Connection) -> str:
+    """
+    Odświeża widok zmaterializowany mv_gtfs_stop_departures (poza otwartą transakcją,
+    aby wykorzystać REFRESH MATERIALIZED VIEW CONCURRENTLY bez blokowania odczytów).
+    """
+    is_populated = await conn.fetchval(
+        """
+        SELECT ispopulated
+        FROM pg_matviews
+        WHERE schemaname = 'public'
+          AND matviewname = 'mv_gtfs_stop_departures';
+        """
+    )
+    if is_populated:
+        await conn.execute(
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_gtfs_stop_departures;",
+            timeout=300.0,
+        )
+        mode = "CONCURRENTLY"
+    else:
+        await conn.execute(
+            "REFRESH MATERIALIZED VIEW mv_gtfs_stop_departures;",
+            timeout=300.0,
+        )
+        mode = "FULL"
+    await conn.execute("ANALYZE mv_gtfs_stop_departures;", timeout=60.0)
+    logger.info("[GTFS] Odświeżono mv_gtfs_stop_departures (%s).", mode)
+    return mode
+
+
+async def _upsert_parsed_gtfs(
+    parsed: Dict[str, Any],
+    pool: Optional[asyncpg.Pool] = None,
+) -> Dict[str, int]:
+    """
+    Zapisuje sparsowane struktury GTFS do 4 tabel PostGIS w jednej transakcji
+    z użyciem idempotentnego INSERT ... ON CONFLICT ... DO UPDATE oraz UNNEST.
+    Nie modyfikuje żadnych istniejących tabel (infra_odcinek_toru, stations, itp.).
+    """
+    db_pool = pool or get_pool()
+    sync_ts = datetime.now(timezone.utc)
+
+    zespoly = parsed["zespoly"]
+    slupki = parsed["slupki"]
+    warianty = parsed["warianty"]
+    lp_rows = parsed["linia_przystanek"]
+    kalendarz = parsed["kalendarz"]
+    odjazdy = parsed["odjazdy"]
+
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            # 1. ztm_zespol_przystankowy
+            if zespoly:
+                await conn.execute(
+                    """
+                    INSERT INTO ztm_zespol_przystankowy (zespol_id, nazwa, town_name, aktualizacja_at)
+                    SELECT zespol_id, nazwa, town_name, $4
+                    FROM UNNEST($1::text[], $2::text[], $3::text[]) AS t(zespol_id, nazwa, town_name)
+                    ON CONFLICT (zespol_id) DO UPDATE SET
+                        nazwa = EXCLUDED.nazwa,
+                        town_name = EXCLUDED.town_name,
+                        aktualizacja_at = EXCLUDED.aktualizacja_at;
+                    """,
+                    [r[0] for r in zespoly],
+                    [r[1] for r in zespoly],
+                    [r[2] for r in zespoly],
+                    sync_ts,
+                )
+
+            # 2. ztm_slupek_peronowy
+            if slupki:
+                await conn.execute(
+                    """
+                    INSERT INTO ztm_slupek_peronowy (
+                        stop_tag, zespol_id, nr_slupka, street_name, zone_id,
+                        wheelchair_boarding, geom_2180, aktualizacja_at
+                    )
+                    SELECT
+                        stop_tag,
+                        zespol_id,
+                        nr_slupka,
+                        street_name,
+                        zone_id,
+                        wheelchair_boarding,
+                        ST_Transform(ST_SetSRID(ST_MakePoint(lon, lat), 4326), 2180),
+                        $9
+                    FROM UNNEST(
+                        $1::text[], $2::text[], $3::text[], $4::text[],
+                        $5::text[], $6::smallint[], $7::double precision[], $8::double precision[]
+                    ) AS t(stop_tag, zespol_id, nr_slupka, street_name, zone_id, wheelchair_boarding, lon, lat)
+                    ON CONFLICT (stop_tag) DO UPDATE SET
+                        zespol_id = EXCLUDED.zespol_id,
+                        nr_slupka = EXCLUDED.nr_slupka,
+                        street_name = EXCLUDED.street_name,
+                        zone_id = EXCLUDED.zone_id,
+                        wheelchair_boarding = EXCLUDED.wheelchair_boarding,
+                        geom_2180 = EXCLUDED.geom_2180,
+                        aktualizacja_at = EXCLUDED.aktualizacja_at;
+                    """,
+                    [r[0] for r in slupki],
+                    [r[1] for r in slupki],
+                    [r[2] for r in slupki],
+                    [r[3] for r in slupki],
+                    [r[4] for r in slupki],
+                    [r[5] for r in slupki],
+                    [r[6] for r in slupki],
+                    [r[7] for r in slupki],
+                    sync_ts,
+                )
+
+            # 3. gtfs_wariant_trasy
+            if warianty:
+                await conn.execute(
+                    """
+                    WITH src AS (
+                        SELECT
+                            line,
+                            transport_type,
+                            shape_id,
+                            direction_id,
+                            headsign,
+                            variant_code,
+                            is_depot_variant,
+                            length_m,
+                            trips_count,
+                            ST_Transform(ST_GeomFromText(geom_wkt, 4326), 2180) AS geom_2180
+                        FROM UNNEST(
+                            $1::text[], $2::text[], $3::text[], $4::int[], $5::text[],
+                            $6::text[], $7::boolean[], $8::numeric(9,1)[], $9::int[], $10::text[]
+                        ) AS t(
+                            line, transport_type, shape_id, direction_id, headsign,
+                            variant_code, is_depot_variant, length_m, trips_count, geom_wkt
+                        )
+                    )
+                    INSERT INTO gtfs_wariant_trasy (
+                        line, transport_type, shape_id, direction_id, headsign,
+                        variant_code, is_depot_variant, length_m, trips_count,
+                        geom_2180, aktualizacja_at
+                    )
+                    SELECT
+                        line,
+                        transport_type,
+                        shape_id,
+                        direction_id,
+                        headsign,
+                        variant_code,
+                        is_depot_variant,
+                        COALESCE(length_m, ROUND(ST_Length(geom_2180)::numeric, 1)),
+                        trips_count,
+                        geom_2180,
+                        $11
+                    FROM src
+                    ON CONFLICT (line, shape_id) DO UPDATE SET
+                        transport_type = EXCLUDED.transport_type,
+                        direction_id = EXCLUDED.direction_id,
+                        headsign = EXCLUDED.headsign,
+                        variant_code = EXCLUDED.variant_code,
+                        is_depot_variant = EXCLUDED.is_depot_variant,
+                        length_m = EXCLUDED.length_m,
+                        trips_count = EXCLUDED.trips_count,
+                        geom_2180 = EXCLUDED.geom_2180,
+                        aktualizacja_at = EXCLUDED.aktualizacja_at;
+                    """,
+                    [r[0] for r in warianty],
+                    [r[1] for r in warianty],
+                    [r[2] for r in warianty],
+                    [r[3] for r in warianty],
+                    [r[4] for r in warianty],
+                    [r[5] for r in warianty],
+                    [r[6] for r in warianty],
+                    [r[7] for r in warianty],
+                    [r[8] for r in warianty],
+                    [r[9] for r in warianty],
+                    sync_ts,
+                )
+
+            # 4. ztm_linia_przystanek
+            if lp_rows:
+                await conn.execute(
+                    """
+                    INSERT INTO ztm_linia_przystanek (
+                        line, transport_type, shape_id, direction_id, stop_sequence,
+                        stop_tag, dist_from_start_m, sched_offset_sec,
+                        sched_offset_min_sec, sched_offset_max_sec, is_on_demand,
+                        aktualizacja_at
+                    )
+                    SELECT
+                        line, transport_type, shape_id, direction_id, stop_sequence,
+                        stop_tag, dist_from_start_m, sched_offset_sec,
+                        sched_offset_min_sec, sched_offset_max_sec, is_on_demand,
+                        $12
+                    FROM UNNEST(
+                        $1::text[], $2::text[], $3::text[], $4::int[], $5::int[],
+                        $6::text[], $7::numeric(8,1)[], $8::int[],
+                        $9::int[], $10::int[], $11::boolean[]
+                    ) AS t(
+                        line, transport_type, shape_id, direction_id, stop_sequence,
+                        stop_tag, dist_from_start_m, sched_offset_sec,
+                        sched_offset_min_sec, sched_offset_max_sec, is_on_demand
+                    )
+                    ON CONFLICT (line, shape_id, stop_sequence) DO UPDATE SET
+                        transport_type = EXCLUDED.transport_type,
+                        direction_id = EXCLUDED.direction_id,
+                        stop_tag = EXCLUDED.stop_tag,
+                        dist_from_start_m = EXCLUDED.dist_from_start_m,
+                        sched_offset_sec = EXCLUDED.sched_offset_sec,
+                        sched_offset_min_sec = EXCLUDED.sched_offset_min_sec,
+                        sched_offset_max_sec = EXCLUDED.sched_offset_max_sec,
+                        is_on_demand = EXCLUDED.is_on_demand,
+                        aktualizacja_at = EXCLUDED.aktualizacja_at;
+                    """,
+                    [r[0] for r in lp_rows],
+                    [r[1] for r in lp_rows],
+                    [r[2] for r in lp_rows],
+                    [r[3] for r in lp_rows],
+                    [r[4] for r in lp_rows],
+                    [r[5] for r in lp_rows],
+                    [r[6] for r in lp_rows],
+                    [r[7] for r in lp_rows],
+                    [r[8] for r in lp_rows],
+                    [r[9] for r in lp_rows],
+                    [r[10] for r in lp_rows],
+                    sync_ts,
+                )
+
+                # Usuń ewentualne nadmiarowe stop_sequence w odświeżonych wariantach,
+                # gdyby w nowym rozkładzie dany wariant (line, shape_id) miał mniej przystanków.
+                await conn.execute(
+                    """
+                    DELETE FROM ztm_linia_przystanek lp
+                    WHERE lp.aktualizacja_at < $1
+                      AND EXISTS (
+                          SELECT 1
+                          FROM gtfs_wariant_trasy wt
+                          WHERE wt.line = lp.line
+                            AND wt.shape_id = lp.shape_id
+                            AND wt.aktualizacja_at = $1
+                      );
+                    """,
+                    sync_ts,
+                )
+
+            # 5. gtfs_kalendarz (transakcyjna podmiana aktualnego kalendarza feedu)
+            await conn.execute("DELETE FROM gtfs_kalendarz;")
+            if kalendarz:
+                await conn.execute(
+                    """
+                    INSERT INTO gtfs_kalendarz (service_id, service_date)
+                    SELECT service_id, service_date
+                    FROM UNNEST($1::text[], $2::date[]) AS t(service_id, service_date)
+                    ON CONFLICT (service_id, service_date) DO NOTHING;
+                    """,
+                    [r[0] for r in kalendarz],
+                    [r[1] for r in kalendarz],
+                )
+
+            # 6. gtfs_odjazdy (transakcyjny TRUNCATE -> binarny COPY bez narzutu indeksów)
+            await conn.execute("TRUNCATE TABLE gtfs_odjazdy;", timeout=60.0)
+            if odjazdy:
+                await conn.copy_records_to_table(
+                    "gtfs_odjazdy",
+                    records=odjazdy,
+                    columns=("stop_tag", "line", "shape_id", "service_id", "departure_sec"),
+                    timeout=300.0,
+                )
+
+        # 7. Odświeżenie widoku zmaterializowanego poza transakcją (CONCURRENTLY)
+        mv_refresh_mode = await refresh_departures_mv(conn)
+        mv_rows_count = await conn.fetchval("SELECT COUNT(*) FROM mv_gtfs_stop_departures;")
+
+    return {
+        "ztm_zespol_przystankowy": len(zespoly),
+        "ztm_slupek_peronowy": len(slupki),
+        "gtfs_wariant_trasy": len(warianty),
+        "ztm_linia_przystanek": len(lp_rows),
+        "gtfs_kalendarz": len(kalendarz),
+        "gtfs_odjazdy": len(odjazdy),
+        "mv_gtfs_stop_departures": mv_rows_count,
+        "mv_refresh_mode": mv_refresh_mode,
+    }
+
+
+async def sync_gtfs_data(
+    force_download: bool = False,
+    ensure_schema: bool = True,
+    pool: Optional[asyncpg.Pool] = None,
+) -> Dict[str, Any]:
+    """
+    Pełny, idempotentny pipeline synchronizacji GTFS -> PostGIS:
+    1. Opcjonalnie upewnia się, że schemat DDL istnieje.
+    2. Korzysta z lokalnego cache z dzisiaj (data/gtfs_raw/) lub pobiera warsaw.zip.
+    3. Parsuje i deduplikuje dane (tramwaje + wybrane linie autobusowe).
+    4. Wykonuje idempotentny upsert do 4 tabel PostGIS w jednej transakcji.
+    """
+    if _SYNC_LOCK.locked():
+        raise RuntimeError("Synchronizacja GTFS jest już w toku.")
+
+    async with _SYNC_LOCK:
+        started_at = datetime.now(timezone.utc)
+        _LAST_SYNC_STATE.update(
+            {
+                "running": True,
+                "last_started_at": started_at.isoformat(),
+                "last_error": None,
+            }
+        )
+        t_start = time.perf_counter()
+        try:
+            if ensure_schema:
+                await apply_gtfs_schema(pool=pool)
+
+            file_info = await ensure_gtfs_files(force_download=force_download)
+            parsed = await asyncio.to_thread(_parse_gtfs_directory, Path(file_info["raw_dir"]))
+            t_db = time.perf_counter()
+            upserted = await _upsert_parsed_gtfs(parsed, pool=pool)
+            db_seconds = round(time.perf_counter() - t_db, 2)
+            total_seconds = round(time.perf_counter() - t_start, 2)
+
+            result = {
+                "status": "ok",
+                "source": file_info["source"],
+                "feed_version": parsed["feed_version"],
+                "filtered_routes_count": parsed["filtered_routes_count"],
+                "filtered_trips_count": parsed["filtered_trips_count"],
+                "raw_stop_times_count": parsed["raw_stop_times_count"],
+                "upserted_rows": upserted,
+                "timing_sec": {
+                    "parse": parsed["parse_seconds"],
+                    "db_upsert": db_seconds,
+                    "total": total_seconds,
+                },
+                "synced_at": datetime.now(timezone.utc).isoformat(),
+            }
+            _LAST_SYNC_STATE.update(
+                {
+                    "running": False,
+                    "last_finished_at": result["synced_at"],
+                    "last_result": result,
+                    "last_error": None,
+                }
+            )
+            logger.info("[GTFS] Synchronizacja zakończona w %.2fs: %s", total_seconds, upserted)
+            return result
+        except Exception as exc:
+            _LAST_SYNC_STATE.update(
+                {
+                    "running": False,
+                    "last_finished_at": datetime.now(timezone.utc).isoformat(),
+                    "last_error": str(exc),
+                }
+            )
+            logger.exception("[GTFS] Błąd synchronizacji GTFS: %s", exc)
+            raise
+
+
+async def get_gtfs_stats(pool: Optional[asyncpg.Pool] = None) -> Dict[str, Any]:
+    """Zwraca statystyki oraz kontrolę integralności 4 tabel GTFS w PostGIS."""
+    db_pool = pool or get_pool()
+    async with db_pool.acquire() as conn:
+        counts = await conn.fetchrow(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM ztm_zespol_przystankowy) AS ztm_zespol_przystankowy,
+                (SELECT COUNT(*) FROM ztm_slupek_peronowy) AS ztm_slupek_peronowy,
+                (SELECT COUNT(*) FROM gtfs_wariant_trasy) AS gtfs_wariant_trasy,
+                (SELECT COUNT(*) FROM ztm_linia_przystanek) AS ztm_linia_przystanek,
+                (SELECT COUNT(*) FROM gtfs_kalendarz) AS gtfs_kalendarz,
+                (SELECT COUNT(*) FROM gtfs_odjazdy) AS gtfs_odjazdy,
+                (SELECT COUNT(*) FROM mv_gtfs_stop_departures) AS mv_gtfs_stop_departures,
+                (SELECT MIN(service_date) FROM gtfs_kalendarz) AS calendar_from,
+                (SELECT MAX(service_date) FROM gtfs_kalendarz) AS calendar_to,
+                (SELECT COUNT(DISTINCT shape_id) FROM gtfs_wariant_trasy) AS unique_shape_ids,
+                (SELECT MAX(aktualizacja_at) FROM gtfs_wariant_trasy) AS last_updated_at;
+            """
+        )
+
+        by_type = await conn.fetch(
+            """
+            SELECT
+                transport_type,
+                COUNT(DISTINCT line) AS lines_count,
+                COUNT(*) AS variants_count,
+                COUNT(*) FILTER (WHERE NOT is_depot_variant) AS regular_variants_count,
+                COUNT(*) FILTER (WHERE is_depot_variant) AS depot_variants_count
+            FROM gtfs_wariant_trasy
+            GROUP BY transport_type
+            ORDER BY transport_type;
+            """
+        )
+
+        integrity = await conn.fetchrow(
+            """
+            WITH seq_check AS (
+                SELECT
+                    line,
+                    shape_id,
+                    MIN(stop_sequence) AS min_seq,
+                    MAX(stop_sequence) AS max_seq,
+                    COUNT(*) AS cnt
+                FROM ztm_linia_przystanek
+                GROUP BY line, shape_id
+            )
+            SELECT
+                (SELECT COUNT(*) FROM seq_check WHERE min_seq <> 0 OR max_seq <> cnt - 1) AS broken_sequence_variants,
+                (
+                    SELECT COUNT(*)
+                    FROM ztm_linia_przystanek lp
+                    LEFT JOIN ztm_slupek_peronowy sp ON sp.stop_tag = lp.stop_tag
+                    WHERE sp.stop_tag IS NULL
+                ) AS orphan_stop_tags_in_lp,
+                (
+                    SELECT COUNT(*)
+                    FROM ztm_slupek_peronowy sp
+                    LEFT JOIN ztm_zespol_przystankowy zp ON zp.zespol_id = sp.zespol_id
+                    WHERE zp.zespol_id IS NULL
+                ) AS orphan_zespol_in_slupki,
+                (
+                    SELECT COUNT(*)
+                    FROM gtfs_wariant_trasy
+                    WHERE geom_2180 IS NULL OR NOT ST_IsValid(geom_2180) OR ST_SRID(geom_2180) <> 2180
+                ) AS invalid_variant_geoms,
+                (
+                    SELECT COUNT(*)
+                    FROM ztm_slupek_peronowy
+                    WHERE geom_2180 IS NULL OR NOT ST_IsValid(geom_2180) OR ST_SRID(geom_2180) <> 2180
+                ) AS invalid_stop_geoms;
+            """
+        )
+
+    return {
+        "tables": {
+            "ztm_zespol_przystankowy": counts["ztm_zespol_przystankowy"],
+            "ztm_slupek_peronowy": counts["ztm_slupek_peronowy"],
+            "gtfs_wariant_trasy": counts["gtfs_wariant_trasy"],
+            "ztm_linia_przystanek": counts["ztm_linia_przystanek"],
+            "gtfs_kalendarz": counts["gtfs_kalendarz"],
+            "gtfs_odjazdy": counts["gtfs_odjazdy"],
+            "mv_gtfs_stop_departures": counts["mv_gtfs_stop_departures"],
+        },
+        "calendar_range": {
+            "from": counts["calendar_from"].isoformat() if counts["calendar_from"] else None,
+            "to": counts["calendar_to"].isoformat() if counts["calendar_to"] else None,
+        },
+        "unique_shape_ids": counts["unique_shape_ids"],
+        "last_updated_at": counts["last_updated_at"].isoformat() if counts["last_updated_at"] else None,
+        "by_transport_type": [dict(r) for r in by_type],
+        "integrity": dict(integrity),
+        "sync_state": get_sync_state(),
+    }
+
+
+async def _cli_main(args: argparse.Namespace) -> None:
+    if not DATABASE_URL:
+        raise RuntimeError("Brak zmiennej DATABASE_URL w .env / środowisku.")
+    pool = await asyncpg.create_pool(
+        dsn=DATABASE_URL,
+        min_size=1,
+        max_size=5,
+        timeout=10.0,
+        command_timeout=60.0,
+    )
+    try:
+        if args.migrate_only:
+            await apply_gtfs_schema(pool=pool)
+            print("Migracja schema_gtfs.sql zakończona.")
+            return
+
+        if not args.stats_only:
+            result = await sync_gtfs_data(
+                force_download=args.force_download,
+                ensure_schema=True,
+                pool=pool,
+            )
+            import json
+            print("=== SYNC RESULT ===")
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+
+        stats = await get_gtfs_stats(pool=pool)
+        import json
+        print("=== GTFS STATS & INTEGRITY ===")
+        print(json.dumps(stats, indent=2, ensure_ascii=False))
+    finally:
+        await pool.close()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    parser = argparse.ArgumentParser(description="Loader GTFS ZTM Warszawa (mkuran.pl -> PostGIS)")
+    parser.add_argument("--migrate-only", action="store_true", help="Wykonaj tylko migrację schema_gtfs.sql")
+    parser.add_argument("--force-download", action="store_true", help="Wymuś ponowne pobranie warsaw.zip")
+    parser.add_argument("--stats-only", action="store_true", help="Pokaż tylko statystyki i testy integralności")
+    asyncio.run(_cli_main(parser.parse_args()))

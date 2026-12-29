@@ -3,10 +3,10 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Warszawa - Infrastruktura rowerowa i tramwaje</title>
+    <title>Warszawa - Infrastruktura rowerowa, tramwaje i GTFS</title>
     <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
     <link href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" rel="stylesheet" />
-    <link rel="stylesheet" href="/static/css/styles.css">
+    <link rel="stylesheet" href="/static/css/styles.css?v=5.0">
 </head>
 <body>
     <div id="info-box" class="glass-panel">
@@ -18,6 +18,20 @@
         
         <div class="nav-actions">
             <a href="/analytics/leaderboard" class="btn-nav-corridor">Veturilo Leaderboard</a>
+        </div>
+    </div>
+
+    <div id="gtfs-route-banner" class="glass-panel gtfs-route-banner hidden" role="status" aria-live="polite">
+        <div class="gtfs-route-banner-main">
+            <span id="gtfs-route-badge" class="gtfs-line-badge"></span>
+            <div class="gtfs-route-banner-text">
+                <div id="gtfs-route-title" class="gtfs-route-banner-title"></div>
+                <div id="gtfs-route-meta" class="gtfs-route-banner-meta"></div>
+            </div>
+        </div>
+        <div class="gtfs-route-banner-actions">
+            <button id="btn-gtfs-fit-route" class="gtfs-banner-btn" type="button" title="Dopasuj mapę do całej trasy">Dopasuj</button>
+            <button id="btn-gtfs-clear-route" class="gtfs-banner-close" type="button" aria-label="Ukryj trasę">&times;</button>
         </div>
     </div>
 
@@ -70,10 +84,26 @@
         <div class="legend-item" style="margin-left: 22px;"><span class="legend-line" style="background: #9a9503;"></span> 40–45 km/h</div>
         <div class="legend-item" style="margin-left: 22px;"><span class="legend-line" style="background: #b6520b;"></span> 25–35 km/h</div>
         <div class="legend-item" style="margin-left: 22px;"><span class="legend-line" style="background: #720404;"></span> ≤ 20 km/h</div>
+
+        <div class="legend-divider"></div>
+
+        <label class="legend-row">
+            <input type="checkbox" id="filter-gtfs-stops" checked>
+            <span class="legend-dot-group">
+                <span class="legend-dot" style="background: #dc2626;"></span>
+                <span class="legend-dot" style="background: #2563eb;"></span>
+            </span>
+            <span class="legend-label">Przystanki GTFS (ZTM)</span>
+        </label>
+        <div class="legend-sub-row">
+            <span><span class="legend-dot-sm" style="background: #dc2626;"></span>Tramwaj</span>
+            <span><span class="legend-dot-sm" style="background: #2563eb;"></span>Autobus</span>
+            <span><span class="legend-dot-sm" style="background: #7c3aed;"></span>Wspólny</span>
+        </div>
     </div>
 
     <div id="map"></div>
 
-    <script src="/static/js/app.js?v=4.2"></script>
+    <script src="/static/js/app.js?v=5.0"></script>
 </body>
 </html>

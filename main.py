@@ -11,6 +11,7 @@ from config import RESOURCES_DIR
 from core.database import close_db_pool, get_pool, init_db_pool
 from modules.bikes.router import router as bikes_router
 from modules.bikes.worker import bike_history_poller_worker
+from modules.gtfs.router import router as gtfs_router
 from modules.infrastructure.router import router as infra_router
 
 logging.basicConfig(
@@ -48,6 +49,7 @@ app = FastAPI(
 # Rejestracja aktywnych routerów
 app.include_router(bikes_router)
 app.include_router(infra_router)
+app.include_router(gtfs_router)
 
 # Zasoby statyczne
 app.mount("/static", StaticFiles(directory=RESOURCES_DIR / "static"), name="static")

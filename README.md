@@ -1,13 +1,12 @@
 # 🏙️ Warsaw Multimodal Transit Analytics (Smart City GIS)
 
-A high-performance spatial analytics and real-time telemetry engine for Warsaw public transit (trams) and bike-sharing infrastructure (Veturilo). The system integrates live GPS streaming, high-frequency map-matching in the Polish metric coordinate system **PUWG 1992 (EPSG:2180)** using **PostGIS**, native database-side GeoJSON serialization, and a custom multimodal scoring model for MaaS (Mobility as a Service) transfer hubs.
+A high-performance spatial analytics and real-time telemetry engine for Warsaw public transit (trams) and bike-sharing infrastructure (Veturilo). The system integrates live GPS streaming, high-frequency map-matching in the Polish metric coordinate system **PUWG 1992 (EPSG:2180)** using **PostGIS**, native database-side GeoJSON serialization, and a custom multimodal scoring model for hubs.
 
 ---
 
 ## 🚀 Key Features
 
-* **Native PostGIS Map-Matching:** Real-time tram positions fetched from the City of Warsaw API are dynamically projected onto the rail track network (`tram_edges`) in EPSG:2180 using GiST spatial indexing (`<->`) and `ST_ClosestPoint`. Erroneous GPS readings deviating by more than 25 meters are automatically pruned (`ST_DWithin`).
-* **Dwell Time Detection:** An event-driven state engine detects passenger boarding and alighting times across platform clusters (`tram_platforms`, 35 m buffer). Validated dwell times between **8.0 s and 180.0 s** are logged into `tram_dwell_events`, eliminating traffic light stops and terminus layovers.
+
 * **Multimodal Hub Scoring:** A weighted analytical SQL model scores bike-sharing stations based on railway accessibility (buffer of 150–250 m), recent tram traffic intensity (past 2 hours), and immediate bike availability.
 * **Platform-Level Analytics Dashboard:** Visualizes per-platform and per-line dwell statistics, sample counts, and stop cluster distributions directly in GeoJSON.
 * **Low-I/O Delta Snapshotting:** The bike worker maintains a RAM cache of current stations and commits only state deltas (`bikes` count changes) to PostgreSQL, heavily optimizing database operations.
