@@ -29,6 +29,8 @@ GTFS_ZIP_PATH = GTFS_RAW_DIR / "warsaw.zip"
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema_gtfs.sql"
 
 TARGET_BUS_LINES = frozenset({"107", "116", "148", "166", "172", "189", "402", "503"})
+TARGET_NIGHT_LINES = frozenset({"N03", "N31", "N33", "N37", "N50", "N81", "N83"})
+MOKOTOW_TARGET_ZESPOLY = ("Warneńska", "Tor Stegny", "Mangalia", "Czarnomorska")
 REQUIRED_GTFS_FILES = (
     "routes.txt",
     "stops.txt",
@@ -185,7 +187,7 @@ def _parse_gtfs_directory(raw_dir: Path) -> Dict[str, Any]:
             if first:
                 feed_version = first.get("feed_version") or None
 
-    # 1. routes.txt
+    # 1. routes.txt (tramwaje + wybrane autobusy dzienne + linie nocne korytarza Mokotowa/Stegien/Wilanowa)
     filtered_routes: Dict[str, Tuple[str, str]] = {}  # route_id -> (line, transport_type)
     with (raw_dir / "routes.txt").open("r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
@@ -195,6 +197,8 @@ def _parse_gtfs_directory(raw_dir: Path) -> Dict[str, Any]:
             rid = row["route_id"].strip()
             if rt == "0":
                 filtered_routes[rid] = (short_name, "tram")
+            elif rt == "3" and short_name in TARGET_NIGHT_LINES:
+                filtered_routes[rid] = (short_name, "night")
             elif rt == "3" and short_name in TARGET_BUS_LINES:
                 filtered_routes[rid] = (short_name, "bus")
 
@@ -541,6 +545,150 @@ async def apply_gtfs_schema(pool: Optional[asyncpg.Pool] = None) -> None:
     logger.info("[GTFS] Migracja schematu %s wykonana pomyślnie.", SCHEMA_PATH.name)
 
 
+async def rebuild_mokotow_feeder(
+    conn: Optional[asyncpg.Connection] = None,
+    pool: Optional[asyncpg.Pool] = None,
+) -> int:
+    """
+    Idempotentnie przebudowuje podgraf gtfs_mokotow_feeder (EPSG:2180) dla
+    docelowych zespołów Warneńska, Tor Stegny oraz Mangalia.
+    Wylicza travel_time_min, intermediate_stops_count, start_frac..target_frac
+    oraz przycięty odcinek segment_geom_2180 (ST_LineSubstring po ST_LineLocatePoint).
+    """
+    insert_sql = """
+    WITH targets AS (
+        SELECT DISTINCT ON (lp.line, lp.shape_id, zp.nazwa)
+            lp.line,
+            lp.shape_id,
+            lp.stop_sequence AS target_seq,
+            lp.stop_tag AS target_stop_tag,
+            lp.sched_offset_sec AS target_offset_sec,
+            lp.dist_from_start_m AS target_dist_m,
+            sp.zespol_id AS target_zespol_id,
+            zp.nazwa AS target_zespol,
+            sp.geom_2180 AS target_geom_2180
+        FROM ztm_linia_przystanek lp
+        JOIN ztm_slupek_peronowy sp ON sp.stop_tag = lp.stop_tag
+        JOIN ztm_zespol_przystankowy zp ON zp.zespol_id = sp.zespol_id
+        WHERE zp.nazwa = ANY($1::text[])
+        ORDER BY lp.line, lp.shape_id, zp.nazwa, lp.stop_sequence ASC
+    ),
+    pairs AS (
+        SELECT
+            lp_s.stop_tag AS start_stop_tag,
+            sp_s.zespol_id AS start_zespol_id,
+            zp_s.nazwa AS start_zespol_nazwa,
+            sp_s.nr_slupka AS start_nr_slupka,
+            t.target_stop_tag,
+            t.target_zespol_id,
+            t.target_zespol,
+            wt.line,
+            wt.transport_type,
+            wt.shape_id,
+            wt.headsign,
+            lp_s.stop_sequence AS start_seq,
+            t.target_seq,
+            GREATEST(0, (t.target_seq - lp_s.stop_sequence) - 1) AS intermediate_stops_count,
+            GREATEST(0, t.target_offset_sec - lp_s.sched_offset_sec) AS travel_time_sec,
+            ROUND((GREATEST(0, t.target_offset_sec - lp_s.sched_offset_sec) / 60.0)::numeric, 1) AS travel_time_min,
+            sp_s.geom_2180 AS start_geom_2180,
+            t.target_geom_2180,
+            wt.geom_2180 AS route_geom_2180,
+            ST_LineLocatePoint(wt.geom_2180, sp_s.geom_2180) AS loc_start,
+            ST_LineLocatePoint(wt.geom_2180, t.target_geom_2180) AS loc_target,
+            LEAST(1.0, GREATEST(0.0, (lp_s.dist_from_start_m / NULLIF(wt.length_m, 0))::double precision)) AS dist_start,
+            LEAST(1.0, GREATEST(0.0, (t.target_dist_m / NULLIF(wt.length_m, 0))::double precision)) AS dist_target
+        FROM targets t
+        JOIN gtfs_wariant_trasy wt
+          ON wt.line = t.line AND wt.shape_id = t.shape_id
+        JOIN ztm_linia_przystanek lp_s
+          ON lp_s.line = t.line
+         AND lp_s.shape_id = t.shape_id
+         AND lp_s.stop_sequence < t.target_seq
+        JOIN ztm_slupek_peronowy sp_s ON sp_s.stop_tag = lp_s.stop_tag
+        JOIN ztm_zespol_przystankowy zp_s ON zp_s.zespol_id = sp_s.zespol_id
+        WHERE sp_s.zespol_id <> t.target_zespol_id
+    ),
+    resolved AS (
+        SELECT
+            p.*,
+            CASE
+                WHEN p.loc_start < p.loc_target THEN p.loc_start
+                WHEN p.dist_start IS NOT NULL AND p.dist_target IS NOT NULL AND p.dist_start < p.dist_target THEN p.dist_start
+                ELSE LEAST(p.loc_start, p.loc_target)
+            END AS start_frac,
+            CASE
+                WHEN p.loc_start < p.loc_target THEN p.loc_target
+                WHEN p.dist_start IS NOT NULL AND p.dist_target IS NOT NULL AND p.dist_start < p.dist_target THEN p.dist_target
+                ELSE GREATEST(p.loc_start, p.loc_target)
+            END AS target_frac
+        FROM pairs p
+    ),
+    segmented AS (
+        SELECT
+            r.*,
+            CASE
+                WHEN r.start_frac < r.target_frac THEN ST_LineSubstring(r.route_geom_2180, r.start_frac, r.target_frac)
+                ELSE ST_MakeLine(r.start_geom_2180, r.target_geom_2180)
+            END AS raw_segment
+        FROM resolved r
+    )
+    INSERT INTO gtfs_mokotow_feeder (
+        start_stop_tag, start_zespol_id, start_zespol_nazwa, start_nr_slupka,
+        target_stop_tag, target_zespol_id, target_zespol,
+        line, transport_type, shape_id, headsign,
+        start_seq, target_seq, intermediate_stops_count,
+        travel_time_sec, travel_time_min,
+        start_frac, target_frac,
+        start_geom_2180, segment_geom_2180, aktualizacja_at
+    )
+    SELECT DISTINCT ON (start_stop_tag, target_zespol, line, shape_id)
+        start_stop_tag,
+        start_zespol_id,
+        start_zespol_nazwa,
+        start_nr_slupka,
+        target_stop_tag,
+        target_zespol_id,
+        target_zespol,
+        line,
+        transport_type,
+        shape_id,
+        headsign,
+        start_seq,
+        target_seq,
+        intermediate_stops_count,
+        travel_time_sec,
+        travel_time_min,
+        start_frac,
+        target_frac,
+        start_geom_2180,
+        CASE
+            WHEN GeometryType(raw_segment) = 'LINESTRING' AND ST_NPoints(raw_segment) >= 2 THEN raw_segment
+            ELSE ST_MakeLine(start_geom_2180, target_geom_2180)
+        END AS segment_geom_2180,
+        CURRENT_TIMESTAMP
+    FROM segmented
+    ORDER BY start_stop_tag, target_zespol, line, shape_id, start_seq DESC;
+    """
+
+    if conn is not None:
+        await conn.execute("TRUNCATE TABLE gtfs_mokotow_feeder;", timeout=60.0)
+        await conn.execute(insert_sql, list(MOKOTOW_TARGET_ZESPOLY), timeout=120.0)
+        cnt = await conn.fetchval("SELECT COUNT(*) FROM gtfs_mokotow_feeder;")
+        logger.info("[GTFS] Przebudowano podgraf gtfs_mokotow_feeder: %d krawędzi.", cnt)
+        return int(cnt)
+
+    db_pool = pool or get_pool()
+    async with db_pool.acquire() as own_conn:
+        async with own_conn.transaction():
+            await own_conn.execute("TRUNCATE TABLE gtfs_mokotow_feeder;", timeout=60.0)
+            await own_conn.execute(insert_sql, list(MOKOTOW_TARGET_ZESPOLY), timeout=120.0)
+            cnt = await own_conn.fetchval("SELECT COUNT(*) FROM gtfs_mokotow_feeder;")
+        await own_conn.execute("ANALYZE gtfs_mokotow_feeder;", timeout=60.0)
+    logger.info("[GTFS] Przebudowano podgraf gtfs_mokotow_feeder: %d krawędzi.", cnt)
+    return int(cnt)
+
+
 async def _upsert_parsed_gtfs(
     parsed: Dict[str, Any],
     pool: Optional[asyncpg.Pool] = None,
@@ -783,7 +931,11 @@ async def _upsert_parsed_gtfs(
                 timeout=600.0,
             )
 
+            # 6. Podgraf dojazdowy na Dolny Mokotów (Warneńska, Tor Stegny, Mangalia)
+            mokotow_feeder_count = await rebuild_mokotow_feeder(conn=conn)
+
         await conn.execute("ANALYZE gtfs_stop_departures;", timeout=120.0)
+        await conn.execute("ANALYZE gtfs_mokotow_feeder;", timeout=60.0)
 
     return {
         "ztm_zespol_przystankowy": len(zespoly),
@@ -791,6 +943,7 @@ async def _upsert_parsed_gtfs(
         "gtfs_wariant_trasy": len(warianty),
         "ztm_linia_przystanek": len(lp_rows),
         "gtfs_stop_departures": departures_count,
+        "gtfs_mokotow_feeder": mokotow_feeder_count,
     }
 
 
@@ -990,6 +1143,7 @@ async def get_gtfs_stats(pool: Optional[asyncpg.Pool] = None) -> Dict[str, Any]:
                 (SELECT COUNT(*) FROM gtfs_wariant_trasy) AS gtfs_wariant_trasy,
                 (SELECT COUNT(*) FROM ztm_linia_przystanek) AS ztm_linia_przystanek,
                 (SELECT COUNT(*) FROM gtfs_stop_departures) AS gtfs_stop_departures,
+                (SELECT COUNT(*) FROM gtfs_mokotow_feeder) AS gtfs_mokotow_feeder,
                 (SELECT MIN(service_date) FROM gtfs_stop_departures) AS calendar_from,
                 (SELECT MAX(service_date) FROM gtfs_stop_departures) AS calendar_to,
                 (SELECT COUNT(DISTINCT shape_id) FROM gtfs_wariant_trasy) AS unique_shape_ids,
@@ -1057,6 +1211,7 @@ async def get_gtfs_stats(pool: Optional[asyncpg.Pool] = None) -> Dict[str, Any]:
             "gtfs_wariant_trasy": counts["gtfs_wariant_trasy"],
             "ztm_linia_przystanek": counts["ztm_linia_przystanek"],
             "gtfs_stop_departures": counts["gtfs_stop_departures"],
+            "gtfs_mokotow_feeder": counts["gtfs_mokotow_feeder"],
         },
         "calendar_range": {
             "from": counts["calendar_from"].isoformat() if counts["calendar_from"] else None,
@@ -1086,6 +1241,12 @@ async def _cli_main(args: argparse.Namespace) -> None:
             print("Migracja schema_gtfs.sql zakończona.")
             return
 
+        if args.rebuild_feeder:
+            await apply_gtfs_schema(pool=pool)
+            cnt = await rebuild_mokotow_feeder(pool=pool)
+            print(f"Przebudowano gtfs_mokotow_feeder: {cnt} krawędzi.")
+            return
+
         if not args.stats_only:
             result = await sync_gtfs_to_postgis(
                 force_download=args.force_download,
@@ -1110,6 +1271,7 @@ if __name__ == "__main__":
     )
     parser = argparse.ArgumentParser(description="Loader GTFS ZTM Warszawa (mkuran.pl -> PostGIS)")
     parser.add_argument("--migrate-only", action="store_true", help="Wykonaj tylko migrację schema_gtfs.sql")
+    parser.add_argument("--rebuild-feeder", action="store_true", help="Zmigruj schemat i przebuduj podgraf gtfs_mokotow_feeder")
     parser.add_argument("--force-download", action="store_true", help="Wymuś ponowne pobranie warsaw.zip")
     parser.add_argument("--cleanup", action="store_true", help="Usuń rozpakowane *.txt po imporcie")
     parser.add_argument("--stats-only", action="store_true", help="Pokaż tylko statystyki i testy integralności")

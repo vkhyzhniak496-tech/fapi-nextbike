@@ -36,6 +36,27 @@ let activeDeparturesCache = [];
 let activeCalendarStatus = true;
 const selectedLineFilters = new Set();
 
+// Stan trybu „Dojazd bezpośredni na Dolny Mokotów”
+let mokotowRadarActive = false;
+let mokotowRadiusM = 500;
+let mokotowUserCoords = null; // { lat, lon }
+let mokotowLastPayload = null;
+let mokotowSelectedRouteKey = null;
+let mokotowSelectedTargetFilter = null;
+let mokotowRequestId = 0;
+
+function transportBadgeClass(transportType) {
+    if (transportType === 'tram') return 'tram';
+    if (transportType === 'night') return 'night';
+    return 'bus';
+}
+
+function transportLineColor(transportType) {
+    if (transportType === 'tram') return '#dc2626';
+    if (transportType === 'night') return '#1e3a8a';
+    return '#2563eb';
+}
+
 function escapeHtml(value) {
     return String(value ?? '')
         .replace(/&/g, '&amp;')
@@ -132,7 +153,7 @@ function updateCollapsedBarContent() {
     if (!badgeEl || !titleEl || !subEl) return;
 
     if (activeRouteData) {
-        const tCls = activeRouteData.transport_type === 'tram' ? 'tram' : 'bus';
+        const tCls = transportBadgeClass(activeRouteData.transport_type);
         badgeEl.textContent = activeRouteData.line;
         badgeEl.className = `gtfs-line-badge ${tCls}`;
         titleEl.textContent = `→ ${activeRouteData.headsign}`;
@@ -160,7 +181,7 @@ function syncRouteBarInSheet(map) {
         return;
     }
 
-    const tCls = activeRouteData.transport_type === 'tram' ? 'tram' : 'bus';
+    const tCls = transportBadgeClass(activeRouteData.transport_type);
     const metaText = formatRouteMeta(activeRouteData);
 
     inlineBar.innerHTML = `
@@ -210,7 +231,9 @@ function closeStopSheet(map, clearRoute = true) {
         sheet.classList.remove('open', 'collapsed');
         sheet.setAttribute('aria-hidden', 'true');
     }
-    document.body.classList.remove('gtfs-sheet-open', 'gtfs-sheet-expanded', 'gtfs-sheet-collapsed');
+    if (!mokotowRadarActive) {
+        document.body.classList.remove('gtfs-sheet-open', 'gtfs-sheet-expanded', 'gtfs-sheet-collapsed');
+    }
     selectedStopLabel = '';
     if (map) {
         setSelectedStop(map, null);
@@ -249,7 +272,7 @@ async function highlightGtfsVariant(map, line, shapeId, clickedStopTag) {
     }
     const data = await res.json();
 
-    const routeColor = data.transport_type === 'tram' ? '#dc2626' : '#2563eb';
+    const routeColor = transportLineColor(data.transport_type);
     const lineFc = {
         type: 'FeatureCollection',
         features: [
@@ -304,6 +327,7 @@ async function highlightGtfsVariant(map, line, shapeId, clickedStopTag) {
 function formatStopTypeLabel(transportType) {
     if (transportType === 'tram') return 'Przystanek tramwajowy';
     if (transportType === 'bus') return 'Przystanek autobusowy';
+    if (transportType === 'night') return 'Przystanek linii nocnych';
     return 'Przystanek tramwajowo-autobusowy';
 }
 
@@ -311,10 +335,14 @@ function buildStopCardHtml(props) {
     const label = escapeHtml(props.label || `${props.zespol_nazwa || ''} ${props.nr_slupka || ''}`.trim());
     const ttype = props.transport_type || 'tram';
     const tramSet = new Set(parsePropArray(props.tram_lines));
+    const nightSet = new Set(parsePropArray(props.night_lines));
     const lines = parsePropArray(props.lines);
 
     const badgesHtml = lines.map(line => {
-        const cls = tramSet.has(line) ? 'tram' : (ttype === 'tram' ? 'tram' : 'bus');
+        let cls = 'bus';
+        if (tramSet.has(line)) cls = 'tram';
+        else if (nightSet.has(line) || /^N/i.test(line)) cls = 'night';
+        else if (ttype === 'tram') cls = 'tram';
         return `<button type="button" class="gtfs-line-badge gtfs-line-filter-btn ${cls}" data-filter-line="${escapeHtml(line)}" aria-pressed="false" title="Filtruj odjazdy linii ${escapeHtml(line)}">${escapeHtml(line)}</button>`;
     }).join('');
 
@@ -380,7 +408,7 @@ function renderDeparturesList(map, containerEl, stopTag, departures) {
     }
 
     listEl.innerHTML = filtered.map(dep => {
-        const tCls = dep.transport_type === 'tram' ? 'tram' : 'bus';
+        const tCls = transportBadgeClass(dep.transport_type);
         const isImminent = dep.in_minutes <= 2;
         const etaText = dep.in_minutes <= 0 ? 'Teraz' : `za ${dep.in_minutes} min`;
         const isActive = activeRouteKey === `${dep.line}|${dep.shape_id}`;
@@ -417,7 +445,6 @@ function renderDeparturesList(map, containerEl, stopTag, departures) {
                 });
                 if (isShown) {
                     btn.classList.add('active');
-                    // Po wyborze wariantu automatycznie zwiń dolny panel, aby odsłonić mapę
                     collapseStopSheet();
                 }
             } catch (err) {
@@ -508,6 +535,619 @@ async function openGtfsStopCard(map, feature) {
     bindLineFilterHandlers(map, body, stopTag);
     syncRouteBarInSheet(map);
     await fetchStopDepartures(map, body, stopTag, requestId);
+}
+
+// ==========================================
+// RADAR DOJAZDU: DOLNY MOKOTÓW (WARNEŃSKA / TOR STEGNY / MANGALIA)
+// ==========================================
+
+function clearMokotowMapLayers(map) {
+    const emptyFc = { type: 'FeatureCollection', features: [] };
+    map.getSource('mokotow-search-circle')?.setData(emptyFc);
+    map.getSource('mokotow-user-point')?.setData(emptyFc);
+    map.getSource('mokotow-routes')?.setData(emptyFc);
+    map.getSource('mokotow-entry-stops')?.setData(emptyFc);
+    map.getSource('mokotow-target-hubs')?.setData(emptyFc);
+    if (map.getLayer('mokotow-routes-selected-casing')) {
+        map.setFilter('mokotow-routes-selected-casing', ['==', ['get', 'route_key'], '__none__']);
+    }
+    if (map.getLayer('mokotow-routes-selected-line')) {
+        map.setFilter('mokotow-routes-selected-line', ['==', ['get', 'route_key'], '__none__']);
+    }
+}
+
+function updateMokotowCollapsedBar() {
+    const badge = document.getElementById('mokotow-collapsed-badge');
+    const title = document.getElementById('mokotow-collapsed-title');
+    const sub = document.getElementById('mokotow-collapsed-subtitle');
+    if (!badge || !title || !sub) return;
+
+    const activeConn = mokotowSelectedRouteKey && mokotowLastPayload
+        ? (mokotowLastPayload.connections || []).find(c => c.route_key === mokotowSelectedRouteKey)
+        : null;
+
+    if (mokotowLastPayload?.at_destination && mokotowLastPayload?.destination_info) {
+        badge.className = 'gtfs-line-badge hidden';
+        badge.textContent = '';
+        title.textContent = `Jesteś już w domu (${mokotowLastPayload.destination_info.nearest_zespol})`;
+        sub.textContent = `Tylko ${mokotowLastPayload.destination_info.distance_m} m do przystanku`;
+        return;
+    }
+
+    if (activeConn) {
+        const tCls = transportBadgeClass(activeConn.transport_type);
+        badge.textContent = activeConn.line;
+        badge.className = `gtfs-line-badge ${tCls}`;
+        title.textContent = `${activeConn.start_label} → ${activeConn.target_zespol}`;
+        const eta = activeConn.in_minutes <= 0 ? 'Teraz' : `za ${activeConn.in_minutes} min`;
+        sub.textContent = `Odjazd ${eta} (${activeConn.planned_time}) • jazda ${Math.round(activeConn.travel_time_min)} min`;
+    } else if (mokotowLastPayload) {
+        badge.className = 'gtfs-line-badge hidden';
+        badge.textContent = '';
+        const cnt = mokotowLastPayload.summary?.connections_count ?? 0;
+        title.textContent = `Dolny Mokotów: ${cnt} połączeń (r = ${mokotowRadiusM} m)`;
+        sub.textContent = 'Kliknij, aby rozwinąć lub wskaż inny punkt na mapie';
+    } else {
+        badge.className = 'gtfs-line-badge hidden';
+        badge.textContent = '';
+        title.textContent = 'Dojazd na Dolny Mokotów';
+        sub.textContent = 'Kliknij, aby rozwinąć panel radaru';
+    }
+}
+
+function collapseMokotowSheet() {
+    const sheet = document.getElementById('mokotow-radar-sheet');
+    if (!sheet || !sheet.classList.contains('open')) return;
+    updateMokotowCollapsedBar();
+    sheet.classList.add('collapsed');
+}
+
+function expandMokotowSheet() {
+    const sheet = document.getElementById('mokotow-radar-sheet');
+    if (!sheet || !sheet.classList.contains('open')) return;
+    sheet.classList.remove('collapsed');
+}
+
+function setMokotowSelectedRoute(map, routeKey) {
+    mokotowSelectedRouteKey = routeKey;
+    const filterKey = routeKey ?? '__none__';
+    if (map.getLayer('mokotow-routes-selected-casing')) {
+        map.setFilter('mokotow-routes-selected-casing', ['==', ['get', 'route_key'], filterKey]);
+    }
+    if (map.getLayer('mokotow-routes-selected-line')) {
+        map.setFilter('mokotow-routes-selected-line', ['==', ['get', 'route_key'], filterKey]);
+    }
+
+    const activeBar = document.getElementById('mokotow-active-bar');
+    const conn = routeKey && mokotowLastPayload
+        ? (mokotowLastPayload.connections || []).find(c => c.route_key === routeKey)
+        : null;
+
+    if (!activeBar) return;
+    if (!conn) {
+        activeBar.classList.add('hidden');
+        activeBar.innerHTML = '';
+        document.querySelectorAll('.mokotow-conn-row.active').forEach(el => el.classList.remove('active'));
+        updateMokotowCollapsedBar();
+        return;
+    }
+
+    const tCls = transportBadgeClass(conn.transport_type);
+    activeBar.innerHTML = `
+        <div class="gtfs-inline-route-info">
+            <span class="gtfs-line-badge ${tCls}">${escapeHtml(conn.line)}</span>
+            <div class="gtfs-inline-route-text">
+                <div class="gtfs-inline-route-title">${escapeHtml(conn.start_label)} → ${escapeHtml(conn.target_zespol)}</div>
+                <div class="gtfs-inline-route-meta">Czas jazdy ${Math.round(conn.travel_time_min)} min • ${conn.intermediate_stops_count} przyst. pośrednich</div>
+            </div>
+        </div>
+        <div class="gtfs-inline-route-actions">
+            <button type="button" class="gtfs-icon-btn js-mokotow-fit-selected" title="Dopasuj do wybranej trasy" aria-label="Dopasuj do wybranej trasy">${ICON_FIT_SVG}</button>
+            <button type="button" class="gtfs-icon-btn gtfs-icon-btn-close js-mokotow-clear-selected" title="Wyczyść podświetlenie tej trasy" aria-label="Wyczyść podświetlenie tej trasy">${ICON_CLEAR_SVG}</button>
+        </div>
+    `;
+    activeBar.classList.remove('hidden');
+
+    activeBar.querySelector('.js-mokotow-fit-selected')?.addEventListener('click', () => {
+        fitMokotowRouteFeature(map, routeKey);
+        collapseMokotowSheet();
+    });
+    activeBar.querySelector('.js-mokotow-clear-selected')?.addEventListener('click', () => {
+        setMokotowSelectedRoute(map, null);
+    });
+    updateMokotowCollapsedBar();
+}
+
+function fitMokotowRouteFeature(map, routeKey) {
+    if (!mokotowLastPayload?.routes?.features) return;
+    const feat = mokotowLastPayload.routes.features.find(f => f.properties?.route_key === routeKey);
+    const coords = feat?.geometry?.coordinates || [];
+    if (coords.length === 0) return;
+
+    const bounds = new maplibregl.LngLatBounds();
+    coords.forEach(c => bounds.extend(c));
+    map.fitBounds(bounds, {
+        padding: { top: 72, right: 48, bottom: 110, left: 48 },
+        maxZoom: 15,
+        duration: 700,
+    });
+}
+
+function renderMokotowConnections(map) {
+    const listEl = document.getElementById('mokotow-connections-list');
+    const secLabel = document.getElementById('mokotow-section-label');
+    if (!listEl || !mokotowLastPayload) return;
+
+    if (mokotowLastPayload.at_destination && mokotowLastPayload.destination_info) {
+        const info = mokotowLastPayload.destination_info;
+        if (secLabel) {
+            secLabel.textContent = `Strefa docelowa • ${info.nearest_zespol}`;
+        }
+        listEl.innerHTML = `
+            <div class="mokotow-home-card" role="status">
+                <span class="mokotow-home-icon" aria-hidden="true">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M3 10.5L12 3l9 7.5"></path>
+                        <path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"></path>
+                        <path d="M9 21V13h6v8"></path>
+                    </svg>
+                </span>
+                <div>
+                    <div class="mokotow-home-title">${escapeHtml(info.message)}</div>
+                    <div class="mokotow-home-sub">
+                        Najbliższy słupek: <b>${escapeHtml(info.nearest_stop_label)}</b> (${info.distance_m} m).
+                        Kliknij inny punkt Warszawy, aby sprawdzić powrót na Dolny Mokotów.
+                    </div>
+                </div>
+            </div>
+        `;
+        return;
+    }
+
+    const allConns = mokotowLastPayload.connections || [];
+    const filtered = mokotowSelectedTargetFilter
+        ? allConns.filter(c => (c.targets || [c.target_zespol]).includes(mokotowSelectedTargetFilter))
+        : allConns;
+
+    if (secLabel) {
+        secLabel.textContent = mokotowSelectedTargetFilter
+            ? `Połączenia → ${mokotowSelectedTargetFilter} (${filtered.length})`
+            : `Bezpośrednie połączenia (${filtered.length})`;
+    }
+
+    if (filtered.length === 0) {
+        const msg = allConns.length === 0
+            ? `Brak bezpośrednich połączeń na Dolny Mokotów w promieniu ${mokotowRadiusM} m. Zwiększ promień lub kliknij inny punkt.`
+            : `Brak połączeń do węzła ${mokotowSelectedTargetFilter} w tym promieniu.`;
+        listEl.innerHTML = `<div class="gtfs-popup-state">${escapeHtml(msg)}</div>`;
+        return;
+    }
+
+    listEl.innerHTML = filtered.map(c => {
+        const tCls = transportBadgeClass(c.transport_type);
+        const isImminent = c.in_minutes <= 2;
+        const etaText = c.in_minutes <= 0 ? 'Teraz' : `za ${c.in_minutes} min`;
+        const extraTargets = (c.also_reaches && c.also_reaches.length > 0)
+            ? ` (+ ${c.also_reaches.join(', ')})`
+            : '';
+        const isActive = mokotowSelectedRouteKey === c.route_key;
+        const rideMin = Math.round(c.travel_time_min);
+
+        return `
+            <button
+                type="button"
+                class="mokotow-conn-row${isActive ? ' active' : ''}"
+                data-route-key="${escapeHtml(c.route_key)}"
+            >
+                <div class="mokotow-conn-left">
+                    <span class="gtfs-line-badge ${tCls}">${escapeHtml(c.line)}</span>
+                    <div class="mokotow-conn-main">
+                        <div class="mokotow-conn-route">
+                            ${escapeHtml(c.start_label)}
+                            <span class="mokotow-conn-arrow">→</span>
+                            ${escapeHtml(c.target_zespol)}${escapeHtml(extraTargets)}
+                        </div>
+                        <div class="mokotow-conn-sub">
+                            ${c.intermediate_stops_count} przyst. pośrednich • przyjazd ~${escapeHtml(c.estimated_arrival_time)}
+                        </div>
+                    </div>
+                </div>
+                <div class="mokotow-conn-right">
+                    <div class="gtfs-dep-eta${isImminent ? ' imminent' : ''}">${etaText} (${escapeHtml(c.planned_time)})</div>
+                    <div class="mokotow-conn-ride">Czas jazdy ${rideMin} min</div>
+                </div>
+            </button>
+        `;
+    }).join('');
+
+    listEl.querySelectorAll('.mokotow-conn-row').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const rkey = btn.dataset.routeKey;
+            if (mokotowSelectedRouteKey === rkey) {
+                setMokotowSelectedRoute(map, null);
+                return;
+            }
+            listEl.querySelectorAll('.mokotow-conn-row.active').forEach(el => el.classList.remove('active'));
+            btn.classList.add('active');
+            setMokotowSelectedRoute(map, rkey);
+            fitMokotowRouteFeature(map, rkey);
+            collapseMokotowSheet();
+        });
+    });
+}
+
+function updateMokotowTargetChips(reachableTargets) {
+    const reachableSet = new Set(reachableTargets || []);
+    document.querySelectorAll('.mokotow-target-chip').forEach(btn => {
+        const target = btn.dataset.target;
+        const isReachable = reachableSet.has(target);
+        const isSelected = mokotowSelectedTargetFilter === target;
+        btn.classList.toggle('reachable', isReachable);
+        btn.classList.toggle('selected', isSelected);
+        btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+    });
+}
+
+async function queryMokotowRadar(map, lat, lon, fitOverview = true) {
+    mokotowUserCoords = { lat, lon };
+    const reqId = ++mokotowRequestId;
+    setMokotowSelectedRoute(map, null);
+
+    const statusEl = document.getElementById('mokotow-status-text');
+    const listEl = document.getElementById('mokotow-connections-list');
+    if (statusEl) {
+        statusEl.textContent = `Skanowanie w promieniu ${mokotowRadiusM} m (${lat.toFixed(4)}, ${lon.toFixed(4)})…`;
+    }
+    if (listEl) {
+        listEl.innerHTML = '<div class="gtfs-popup-state">Wyszukiwanie bezpośrednich połączeń na Dolny Mokotów…</div>';
+    }
+
+    map.getSource('mokotow-user-point')?.setData({
+        type: 'FeatureCollection',
+        features: [{
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [lon, lat] },
+            properties: { label: 'Twoja pozycja' },
+        }],
+    });
+
+    try {
+        const params = new URLSearchParams({
+            lat: lat.toFixed(6),
+            lon: lon.toFixed(6),
+            radius_m: String(mokotowRadiusM),
+            limit: '25',
+        });
+        const res = await fetch(`/gtfs/direct-to-mokotow?${params.toString()}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (reqId !== mokotowRequestId || !mokotowRadarActive) return;
+
+        mokotowLastPayload = data;
+
+        // Zasilenie warstw mapy
+        const circleFc = data.search_circle?.geometry
+            ? { type: 'FeatureCollection', features: [data.search_circle] }
+            : { type: 'FeatureCollection', features: [] };
+        map.getSource('mokotow-search-circle')?.setData(circleFc);
+        map.getSource('mokotow-routes')?.setData(data.routes || { type: 'FeatureCollection', features: [] });
+        map.getSource('mokotow-entry-stops')?.setData(data.entry_stops || { type: 'FeatureCollection', features: [] });
+        map.getSource('mokotow-target-hubs')?.setData(data.target_hubs || { type: 'FeatureCollection', features: [] });
+
+        const clockEl = document.getElementById('mokotow-clock-label');
+        if (clockEl && data.query?.current_time) {
+            clockEl.textContent = `Stan na ${data.query.current_time.slice(0, 5)}`;
+        }
+        if (statusEl) {
+            if (data.at_destination && data.destination_info) {
+                statusEl.textContent = `Strefa domu (${data.destination_info.nearest_zespol}: ${data.destination_info.distance_m} m)`;
+            } else {
+                const s = data.summary || {};
+                statusEl.textContent = `Promień ${mokotowRadiusM} m • ${s.entry_stops_count ?? 0} słupków wejściowych • ${s.routes_count ?? 0} tras bezpośrednich`;
+            }
+        }
+
+        updateMokotowTargetChips(data.summary?.reachable_targets || []);
+        renderMokotowConnections(map);
+        updateMokotowCollapsedBar();
+        expandMokotowSheet();
+
+        if (fitOverview) {
+            const bounds = new maplibregl.LngLatBounds();
+            bounds.extend([lon, lat]);
+            if (data.at_destination) {
+                (data.search_circle?.geometry?.coordinates?.[0] || []).forEach(c => bounds.extend(c));
+                (data.target_hubs?.features || [])
+                    .filter(f => f.properties?.is_home)
+                    .forEach(f => {
+                        if (f.geometry?.coordinates) bounds.extend(f.geometry.coordinates);
+                    });
+            } else {
+                (data.target_hubs?.features || []).forEach(f => {
+                    if (f.geometry?.coordinates) bounds.extend(f.geometry.coordinates);
+                });
+                (data.entry_stops?.features || []).forEach(f => {
+                    if (f.geometry?.coordinates) bounds.extend(f.geometry.coordinates);
+                });
+            }
+            if (!bounds.isEmpty()) {
+                map.fitBounds(bounds, {
+                    padding: { top: 80, right: 60, bottom: 260, left: 60 },
+                    maxZoom: data.at_destination ? 15.5 : 14.5,
+                    duration: 750,
+                });
+            }
+        }
+    } catch (err) {
+        if (reqId !== mokotowRequestId) return;
+        console.error('[MOKOTOW] Błąd zapytania /gtfs/direct-to-mokotow:', err);
+        if (statusEl) statusEl.textContent = 'Błąd połączenia z API GTFS.';
+        if (listEl) listEl.innerHTML = '<div class="gtfs-popup-state">Nie udało się pobrać połączeń.</div>';
+    }
+}
+
+function openMokotowRadarMode(map) {
+    mokotowRadarActive = true;
+    closeStopSheet(map, true);
+    document.getElementById('legend')?.classList.remove('active');
+
+    const btn = document.getElementById('btn-mokotow-radar');
+    btn?.classList.add('active');
+    btn?.setAttribute('aria-pressed', 'true');
+
+    const sheet = document.getElementById('mokotow-radar-sheet');
+    if (sheet) {
+        sheet.classList.add('open');
+        sheet.classList.remove('collapsed');
+        sheet.setAttribute('aria-hidden', 'false');
+    }
+    document.body.classList.add('gtfs-sheet-open');
+    map.getCanvas().style.cursor = 'crosshair';
+
+    if (mokotowUserCoords) {
+        queryMokotowRadar(map, mokotowUserCoords.lat, mokotowUserCoords.lon, false);
+    }
+}
+
+function closeMokotowRadarMode(map) {
+    mokotowRadarActive = false;
+    mokotowSelectedRouteKey = null;
+    mokotowSelectedTargetFilter = null;
+    mokotowLastPayload = null;
+    mokotowRequestId++;
+
+    const btn = document.getElementById('btn-mokotow-radar');
+    btn?.classList.remove('active');
+    btn?.setAttribute('aria-pressed', 'false');
+
+    const sheet = document.getElementById('mokotow-radar-sheet');
+    if (sheet) {
+        sheet.classList.remove('open', 'collapsed');
+        sheet.setAttribute('aria-hidden', 'true');
+    }
+    document.body.classList.remove('gtfs-sheet-open');
+    map.getCanvas().style.cursor = '';
+
+    clearMokotowMapLayers(map);
+    updateMokotowTargetChips([]);
+    const activeBar = document.getElementById('mokotow-active-bar');
+    if (activeBar) {
+        activeBar.classList.add('hidden');
+        activeBar.innerHTML = '';
+    }
+}
+
+function setupMokotowRadarLayers(map) {
+    const emptyFc = { type: 'FeatureCollection', features: [] };
+    map.addSource('mokotow-search-circle', { type: 'geojson', data: emptyFc });
+    map.addSource('mokotow-user-point', { type: 'geojson', data: emptyFc });
+    map.addSource('mokotow-routes', { type: 'geojson', data: emptyFc });
+    map.addSource('mokotow-entry-stops', { type: 'geojson', data: emptyFc });
+    map.addSource('mokotow-target-hubs', { type: 'geojson', data: emptyFc });
+
+    // Strefa promienia
+    map.addLayer({
+        id: 'mokotow-circle-fill',
+        type: 'fill',
+        source: 'mokotow-search-circle',
+        paint: {
+            'fill-color': '#0ea5e9',
+            'fill-opacity': 0.12,
+        },
+    });
+    map.addLayer({
+        id: 'mokotow-circle-outline',
+        type: 'line',
+        source: 'mokotow-search-circle',
+        paint: {
+            'line-color': '#0284c7',
+            'line-width': 2,
+            'line-dasharray': [4, 3],
+            'line-opacity': 0.85,
+        },
+    });
+
+    // Graf przyciętych bezpośrednich tras na Dolny Mokotów
+    map.addLayer({
+        id: 'mokotow-routes-casing',
+        type: 'line',
+        source: 'mokotow-routes',
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+            'line-color': '#ffffff',
+            'line-width': 6.5,
+            'line-opacity': 0.82,
+        },
+    });
+    map.addLayer({
+        id: 'mokotow-routes-line',
+        type: 'line',
+        source: 'mokotow-routes',
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+            'line-color': [
+                'match', ['get', 'transport_type'],
+                'tram', '#dc2626',
+                'bus', '#2563eb',
+                'night', '#1e3a8a',
+                '#059669'
+            ],
+            'line-width': 3.5,
+            'line-opacity': 0.78,
+        },
+    });
+
+    // Podświetlenie konkretnego klikniętego połączenia z listy
+    map.addLayer({
+        id: 'mokotow-routes-selected-casing',
+        type: 'line',
+        source: 'mokotow-routes',
+        filter: ['==', ['get', 'route_key'], '__none__'],
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+            'line-color': '#fef08a',
+            'line-width': 11,
+            'line-opacity': 0.95,
+        },
+    });
+    map.addLayer({
+        id: 'mokotow-routes-selected-line',
+        type: 'line',
+        source: 'mokotow-routes',
+        filter: ['==', ['get', 'route_key'], '__none__'],
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+            'line-color': [
+                'match', ['get', 'transport_type'],
+                'tram', '#b91c1c',
+                'bus', '#1d4ed8',
+                'night', '#1e3a8a',
+                '#059669'
+            ],
+            'line-width': 5.5,
+            'line-opacity': 1,
+        },
+    });
+
+    // Pasujące przystanki wejściowe w promieniu
+    map.addLayer({
+        id: 'mokotow-entry-stops-circle',
+        type: 'circle',
+        source: 'mokotow-entry-stops',
+        paint: {
+            'circle-radius': 6.5,
+            'circle-color': '#ffffff',
+            'circle-stroke-width': 3,
+            'circle-stroke-color': [
+                'match', ['get', 'transport_type'],
+                'tram', '#dc2626',
+                'bus', '#2563eb',
+                'night', '#1e3a8a',
+                'mixed', '#7c3aed',
+                '#0284c7'
+            ],
+        },
+    });
+    map.addLayer({
+        id: 'mokotow-entry-stops-label',
+        type: 'symbol',
+        source: 'mokotow-entry-stops',
+        minzoom: 12.5,
+        layout: {
+            'text-field': ['get', 'label'],
+            'text-size': 11,
+            'text-offset': [0, 1.25],
+            'text-anchor': 'top',
+            'text-allow-overlap': false,
+        },
+        paint: {
+            'text-color': '#0f172a',
+            'text-halo-color': '#ffffff',
+            'text-halo-width': 1.8,
+        },
+    });
+
+    // 4 docelowe węzły: Warneńska, Tor Stegny, Mangalia, Czarnomorska
+    map.addLayer({
+        id: 'mokotow-target-hubs-halo',
+        type: 'circle',
+        source: 'mokotow-target-hubs',
+        paint: {
+            'circle-radius': [
+                'case',
+                ['==', ['get', 'is_home'], true], 22,
+                ['==', ['get', 'reachable'], true], 16,
+                11
+            ],
+            'circle-color': [
+                'case',
+                ['==', ['get', 'is_home'], true], '#10b981',
+                ['==', ['get', 'reachable'], true], '#10b981',
+                '#94a3b8'
+            ],
+            'circle-opacity': [
+                'case', ['==', ['get', 'is_home'], true], 0.4, 0.28
+            ],
+        },
+    });
+    map.addLayer({
+        id: 'mokotow-target-hubs-circle',
+        type: 'circle',
+        source: 'mokotow-target-hubs',
+        paint: {
+            'circle-radius': [
+                'case', ['==', ['get', 'is_home'], true], 10.5, 8.5
+            ],
+            'circle-color': [
+                'case',
+                ['==', ['get', 'is_home'], true], '#10b981',
+                ['==', ['get', 'reachable'], true], '#059669',
+                '#64748b'
+            ],
+            'circle-stroke-width': 2.5,
+            'circle-stroke-color': '#ffffff',
+        },
+    });
+    map.addLayer({
+        id: 'mokotow-target-hubs-label',
+        type: 'symbol',
+        source: 'mokotow-target-hubs',
+        layout: {
+            'text-field': ['get', 'nazwa'],
+            'text-size': 12.5,
+            'text-offset': [0, -1.4],
+            'text-anchor': 'bottom',
+            'text-allow-overlap': true,
+        },
+        paint: {
+            'text-color': '#064e3b',
+            'text-halo-color': '#ffffff',
+            'text-halo-width': 2.2,
+        },
+    });
+
+    // Punkt pozycji użytkownika (GPS lub kliknięty na mapie)
+    map.addLayer({
+        id: 'mokotow-user-point-halo',
+        type: 'circle',
+        source: 'mokotow-user-point',
+        paint: {
+            'circle-radius': 14,
+            'circle-color': '#0284c7',
+            'circle-opacity': 0.24,
+        },
+    });
+    map.addLayer({
+        id: 'mokotow-user-point-dot',
+        type: 'circle',
+        source: 'mokotow-user-point',
+        paint: {
+            'circle-radius': 6.5,
+            'circle-color': '#0284c7',
+            'circle-stroke-width': 2.5,
+            'circle-stroke-color': '#ffffff',
+        },
+    });
 }
 
 function setupLayers(map) {
@@ -637,6 +1277,7 @@ function setupLayers(map) {
                 'match', ['get', 'transport_type'],
                 'tram', '#dc2626',
                 'bus', '#2563eb',
+                'night', '#1e3a8a',
                 'mixed', '#7c3aed',
                 '#2563eb'
             ],
@@ -662,6 +1303,7 @@ function setupLayers(map) {
                 'match', ['get', 'transport_type'],
                 'tram', '#dc2626',
                 'bus', '#2563eb',
+                'night', '#1e3a8a',
                 'mixed', '#7c3aed',
                 '#2563eb'
             ],
@@ -711,17 +1353,32 @@ function setupLayers(map) {
         },
     });
 
+    // E. Warstwy radaru dojazdu na Dolny Mokotów
+    setupMokotowRadarLayers(map);
+
+    // Kliknięcie dowolnego punktu mapy w trybie radaru -> symulacja pozycji użytkownika
+    map.on('click', (e) => {
+        if (!mokotowRadarActive) return;
+        queryMokotowRadar(map, e.lngLat.lat, e.lngLat.lng, true);
+    });
+
     map.on('click', 'gtfs-stops-hit', (e) => {
+        if (mokotowRadarActive) return;
         const feat = pickNearestFeature(e.features, e.lngLat);
         if (!feat) return;
         openGtfsStopCard(map, feat);
     });
 
-    map.on('mouseenter', 'gtfs-stops-hit', () => { map.getCanvas().style.cursor = 'pointer'; });
-    map.on('mouseleave', 'gtfs-stops-hit', () => { map.getCanvas().style.cursor = ''; });
+    map.on('mouseenter', 'gtfs-stops-hit', () => {
+        if (!mokotowRadarActive) map.getCanvas().style.cursor = 'pointer';
+    });
+    map.on('mouseleave', 'gtfs-stops-hit', () => {
+        map.getCanvas().style.cursor = mokotowRadarActive ? 'crosshair' : '';
+    });
 
-    // Kliknięcie w odcinek torowiska -> podświetlenie + popup (z priorytetem dla słupków GTFS)
+    // Kliknięcie w odcinek torowiska -> podświetlenie + popup (poza trybem radaru i z priorytetem słupków GTFS)
     map.on('click', 'tram-tracks', (e) => {
+        if (mokotowRadarActive) return;
         if (map.getLayer('gtfs-stops-hit')) {
             const gtfsHits = map.queryRenderedFeatures(e.point, { layers: ['gtfs-stops-hit'] });
             if (gtfsHits.length > 0) return;
@@ -753,8 +1410,12 @@ function setupLayers(map) {
         });
     });
 
-    map.on('mouseenter', 'tram-tracks', () => { map.getCanvas().style.cursor = 'pointer'; });
-    map.on('mouseleave', 'tram-tracks', () => { map.getCanvas().style.cursor = ''; });
+    map.on('mouseenter', 'tram-tracks', () => {
+        if (!mokotowRadarActive) map.getCanvas().style.cursor = 'pointer';
+    });
+    map.on('mouseleave', 'tram-tracks', () => {
+        map.getCanvas().style.cursor = mokotowRadarActive ? 'crosshair' : '';
+    });
 }
 
 // --- FILTRY I INTERAKCJA UI ---
@@ -817,12 +1478,8 @@ function setupSheetInteractions(map) {
     const collapsedBar = document.getElementById('gtfs-sheet-collapsed-bar');
     const closeBtn = document.getElementById('btn-gtfs-close-sheet');
 
-    // Kliknięcie w zwiniętą belkę zawsze rozwija panel
-    collapsedBar?.addEventListener('click', () => {
-        expandStopSheet();
-    });
+    collapsedBar?.addEventListener('click', () => expandStopSheet());
 
-    // Kliknięcie w uchwyt przełącza stan zwinięty <-> rozwinięty
     handleBar?.addEventListener('click', () => {
         if (!sheet?.classList.contains('open')) return;
         if (sheet.classList.contains('collapsed')) {
@@ -832,17 +1489,11 @@ function setupSheetInteractions(map) {
         }
     });
 
-    // Główny krzyżyk zamyka panel i usuwa aktywny wariant z mapy
-    closeBtn?.addEventListener('click', () => {
-        closeStopSheet(map, true);
-    });
+    closeBtn?.addEventListener('click', () => closeStopSheet(map, true));
 
-    // Gesty swipe na uchwycie (w dół: zwiń lub zamknij; w górę: rozwiń)
     let startY = null;
     handleBar?.addEventListener('touchstart', (e) => {
-        if (e.touches.length === 1) {
-            startY = e.touches[0].clientY;
-        }
+        if (e.touches.length === 1) startY = e.touches[0].clientY;
     }, { passive: true });
 
     handleBar?.addEventListener('touchend', (e) => {
@@ -861,6 +1512,101 @@ function setupSheetInteractions(map) {
             }
         }
     }, { passive: true });
+}
+
+function setupMokotowRadarInteractions(map) {
+    const toggleBtn = document.getElementById('btn-mokotow-radar');
+    const closeBtn = document.getElementById('btn-mokotow-close');
+    const geoBtn = document.getElementById('btn-mokotow-geolocate');
+    const handleBar = document.getElementById('mokotow-sheet-handle-bar');
+    const collapsedBar = document.getElementById('mokotow-collapsed-bar');
+    const sheet = document.getElementById('mokotow-radar-sheet');
+
+    toggleBtn?.addEventListener('click', () => {
+        if (mokotowRadarActive) {
+            closeMokotowRadarMode(map);
+        } else {
+            openMokotowRadarMode(map);
+        }
+    });
+
+    closeBtn?.addEventListener('click', () => closeMokotowRadarMode(map));
+    collapsedBar?.addEventListener('click', () => expandMokotowSheet());
+
+    handleBar?.addEventListener('click', () => {
+        if (!sheet?.classList.contains('open')) return;
+        if (sheet.classList.contains('collapsed')) {
+            expandMokotowSheet();
+        } else {
+            collapseMokotowSheet();
+        }
+    });
+
+    let startY = null;
+    handleBar?.addEventListener('touchstart', (e) => {
+        if (e.touches.length === 1) startY = e.touches[0].clientY;
+    }, { passive: true });
+    handleBar?.addEventListener('touchend', (e) => {
+        if (startY === null || e.changedTouches.length === 0) return;
+        const deltaY = e.changedTouches[0].clientY - startY;
+        startY = null;
+        if (!sheet?.classList.contains('open')) return;
+        if (deltaY < -32 && sheet.classList.contains('collapsed')) {
+            expandMokotowSheet();
+        } else if (deltaY > 40) {
+            if (!sheet.classList.contains('collapsed')) {
+                collapseMokotowSheet();
+            } else {
+                closeMokotowRadarMode(map);
+            }
+        }
+    }, { passive: true });
+
+    // Geolokalizacja przeglądarki
+    geoBtn?.addEventListener('click', () => {
+        const statusEl = document.getElementById('mokotow-status-text');
+        if (!navigator.geolocation) {
+            if (statusEl) statusEl.textContent = 'Przeglądarka nie obsługuje geolokalizacji — kliknij punkt na mapie.';
+            return;
+        }
+        if (statusEl) statusEl.textContent = 'Pobieranie Twojej lokalizacji GPS…';
+        navigator.geolocation.getCurrentPosition(
+            (pos) => {
+                const { latitude, longitude } = pos.coords;
+                queryMokotowRadar(map, latitude, longitude, true);
+            },
+            (err) => {
+                console.warn('[MOKOTOW] Błąd geolokalizacji:', err);
+                if (statusEl) statusEl.textContent = 'Brak zgody lub sygnału GPS — kliknij dowolny punkt na mapie.';
+            },
+            { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 }
+        );
+    });
+
+    // Wybór promienia wyszukiwania (300 / 500 / 800 / 1200 m)
+    document.querySelectorAll('#mokotow-radius-group .mokotow-radius-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const r = Number(btn.dataset.radius);
+            if (!r) return;
+            mokotowRadiusM = r;
+            document.querySelectorAll('#mokotow-radius-group .mokotow-radius-btn').forEach(b => {
+                b.classList.toggle('active', Number(b.dataset.radius) === r);
+            });
+            if (mokotowUserCoords) {
+                queryMokotowRadar(map, mokotowUserCoords.lat, mokotowUserCoords.lon, false);
+            }
+        });
+    });
+
+    // Filtrowanie listy po jednym z 3 węzłów docelowych
+    document.querySelectorAll('#mokotow-targets-strip .mokotow-target-chip').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const target = btn.dataset.target;
+            mokotowSelectedTargetFilter = (mokotowSelectedTargetFilter === target) ? null : target;
+            updateMokotowTargetChips(mokotowLastPayload?.summary?.reachable_targets || []);
+            renderMokotowConnections(map);
+        });
+    });
 }
 
 // --- START APLIKACJI ---
@@ -886,6 +1632,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const willOpen = !legend.classList.contains('active');
         if (willOpen) {
             closeStopSheet(map, false);
+            if (mokotowRadarActive) collapseMokotowSheet();
         }
         legend.classList.toggle('active', willOpen);
     };
@@ -895,11 +1642,16 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
-            closeStopSheet(map, true);
+            if (mokotowRadarActive) {
+                closeMokotowRadarMode(map);
+            } else {
+                closeStopSheet(map, true);
+            }
         }
     });
 
     setupSheetInteractions(map);
+    setupMokotowRadarInteractions(map);
 
     ['filter-ddr', 'filter-lane', 'filter-woonerf', 'filter-tempo30'].forEach(id => {
         document.getElementById(id)?.addEventListener('change', () => updateCyclewaysFilter(map));

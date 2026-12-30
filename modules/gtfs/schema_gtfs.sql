@@ -80,7 +80,7 @@ COMMENT ON TABLE ztm_slupek_peronowy IS
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS gtfs_wariant_trasy (
     line              TEXT NOT NULL,
-    transport_type    TEXT NOT NULL CHECK (transport_type IN ('tram', 'bus')),
+    transport_type    TEXT NOT NULL CHECK (transport_type IN ('tram', 'bus', 'night')),
     shape_id          TEXT NOT NULL,
     direction_id      INT NOT NULL CHECK (direction_id IN (0, 1)),
     headsign          TEXT NOT NULL,
@@ -92,6 +92,12 @@ CREATE TABLE IF NOT EXISTS gtfs_wariant_trasy (
     aktualizacja_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (line, shape_id)
 );
+
+ALTER TABLE gtfs_wariant_trasy
+    DROP CONSTRAINT IF EXISTS gtfs_wariant_trasy_transport_type_check;
+ALTER TABLE gtfs_wariant_trasy
+    ADD CONSTRAINT gtfs_wariant_trasy_transport_type_check
+    CHECK (transport_type IN ('tram', 'bus', 'night'));
 
 CREATE INDEX IF NOT EXISTS idx_gtfs_wariant_shape_id
     ON gtfs_wariant_trasy USING btree (shape_id);
@@ -148,7 +154,7 @@ $$;
 
 CREATE TABLE IF NOT EXISTS ztm_linia_przystanek (
     line                  TEXT NOT NULL,
-    transport_type        TEXT NOT NULL CHECK (transport_type IN ('tram', 'bus')),
+    transport_type        TEXT NOT NULL CHECK (transport_type IN ('tram', 'bus', 'night')),
     shape_id              TEXT NOT NULL,
     direction_id          INT NOT NULL CHECK (direction_id IN (0, 1)),
     stop_sequence         INT NOT NULL CHECK (stop_sequence >= 0),
@@ -185,6 +191,12 @@ CREATE INDEX IF NOT EXISTS idx_ztm_lp_line_stop
 CREATE INDEX IF NOT EXISTS idx_ztm_lp_type_line_dir
     ON ztm_linia_przystanek USING btree (transport_type, line, direction_id);
 
+ALTER TABLE ztm_linia_przystanek
+    DROP CONSTRAINT IF EXISTS ztm_linia_przystanek_transport_type_check;
+ALTER TABLE ztm_linia_przystanek
+    ADD CONSTRAINT ztm_linia_przystanek_transport_type_check
+    CHECK (transport_type IN ('tram', 'bus', 'night'));
+
 COMMENT ON TABLE ztm_linia_przystanek IS
     'Sekwencje przystanków (stop_sequence 0-based) dla wariantów tras wraz z dystansem w metrach i rozkładowym czasem przejazdu.';
 
@@ -219,3 +231,68 @@ CREATE INDEX IF NOT EXISTS idx_gtfs_stop_departures_lookup
 
 COMMENT ON TABLE gtfs_stop_departures IS
     'Gotowe, zdenormalizowane odjazdy GTFS per (stop_tag, service_date, departure_sec) dla szybkich odczytów bez JOIN-ów.';
+
+
+-- -----------------------------------------------------------------------------
+-- 6. Podgraf dojazdowy na Dolny Mokotów (Warneńska, Tor Stegny, Mangalia, Czarnomorska)
+--    Przechowuje wyłącznie warianty (line, shape_id) i słupki poprzedzające
+--    (start_seq < target_seq) bezpośredni dojazd do jednego z 4 węzłów docelowych
+--    wraz z przyciętą geometrią segment_geom_2180 (ST_LineSubstring) oraz
+--    ułamkami start_frac..target_frac gotowymi pod rzutowanie telemetrii GPS.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS gtfs_mokotow_feeder (
+    start_stop_tag            TEXT NOT NULL
+                                  REFERENCES ztm_slupek_peronowy (stop_tag)
+                                  ON UPDATE CASCADE
+                                  ON DELETE CASCADE,
+    start_zespol_id           TEXT NOT NULL,
+    start_zespol_nazwa        TEXT NOT NULL,
+    start_nr_slupka           TEXT NOT NULL,
+    target_stop_tag           TEXT NOT NULL
+                                  REFERENCES ztm_slupek_peronowy (stop_tag)
+                                  ON UPDATE CASCADE
+                                  ON DELETE CASCADE,
+    target_zespol_id          TEXT NOT NULL,
+    target_zespol             TEXT NOT NULL CHECK (target_zespol IN ('Warneńska', 'Tor Stegny', 'Mangalia', 'Czarnomorska')),
+    line                      TEXT NOT NULL,
+    transport_type            TEXT NOT NULL CHECK (transport_type IN ('tram', 'bus', 'night')),
+    shape_id                  TEXT NOT NULL,
+    headsign                  TEXT NOT NULL,
+    start_seq                 INT NOT NULL CHECK (start_seq >= 0),
+    target_seq                INT NOT NULL CHECK (target_seq > start_seq),
+    intermediate_stops_count  INT NOT NULL CHECK (intermediate_stops_count >= 0),
+    travel_time_sec           INT NOT NULL CHECK (travel_time_sec >= 0),
+    travel_time_min           NUMERIC(5, 1) NOT NULL CHECK (travel_time_min >= 0),
+    start_frac                DOUBLE PRECISION NOT NULL CHECK (start_frac >= 0.0 AND start_frac <= 1.0),
+    target_frac               DOUBLE PRECISION NOT NULL CHECK (target_frac >= 0.0 AND target_frac <= 1.0 AND target_frac >= start_frac),
+    start_geom_2180           GEOMETRY(Point, 2180) NOT NULL,
+    segment_geom_2180         GEOMETRY(LineString, 2180) NOT NULL,
+    aktualizacja_at           TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (start_stop_tag, target_zespol, line, shape_id),
+    CONSTRAINT fk_mokotow_feeder_wariant
+        FOREIGN KEY (line, shape_id)
+        REFERENCES gtfs_wariant_trasy (line, shape_id)
+        ON UPDATE CASCADE
+        ON DELETE CASCADE
+);
+
+ALTER TABLE gtfs_mokotow_feeder
+    DROP CONSTRAINT IF EXISTS gtfs_mokotow_feeder_target_zespol_check,
+    DROP CONSTRAINT IF EXISTS gtfs_mokotow_feeder_transport_type_check;
+ALTER TABLE gtfs_mokotow_feeder
+    ADD CONSTRAINT gtfs_mokotow_feeder_target_zespol_check
+        CHECK (target_zespol IN ('Warneńska', 'Tor Stegny', 'Mangalia', 'Czarnomorska')),
+    ADD CONSTRAINT gtfs_mokotow_feeder_transport_type_check
+        CHECK (transport_type IN ('tram', 'bus', 'night'));
+
+CREATE INDEX IF NOT EXISTS idx_gtfs_mokotow_feeder_start_geom
+    ON gtfs_mokotow_feeder USING gist (start_geom_2180);
+
+CREATE INDEX IF NOT EXISTS idx_gtfs_mokotow_feeder_segment_geom
+    ON gtfs_mokotow_feeder USING gist (segment_geom_2180);
+
+CREATE INDEX IF NOT EXISTS idx_gtfs_mokotow_feeder_lookup
+    ON gtfs_mokotow_feeder USING btree (start_stop_tag, line, shape_id);
+
+COMMENT ON TABLE gtfs_mokotow_feeder IS
+    'Podgraf bezpośrednich dojazdów na Dolny Mokotów (Warneńska, Tor Stegny, Mangalia, Czarnomorska) w EPSG:2180.';
