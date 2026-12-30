@@ -38,7 +38,6 @@ const selectedLineFilters = new Set();
 
 // Stan trybu „Dojazd bezpośredni na Dolny Mokotów”
 let mokotowRadarActive = false;
-let mokotowRadiusM = 500;
 let mokotowUserCoords = null; // { lat, lon }
 let mokotowLastPayload = null;
 let mokotowSelectedRouteKey = null;
@@ -579,7 +578,7 @@ function setBackgroundLayersDimmed(map, dimmed) {
 
 function clearMokotowMapLayers(map) {
     const emptyFc = { type: 'FeatureCollection', features: [] };
-    map.getSource('mokotow-search-circle')?.setData(emptyFc);
+    map.getSource('mokotow-user-to-stop')?.setData(emptyFc);
     map.getSource('mokotow-user-point')?.setData(emptyFc);
     map.getSource('mokotow-routes')?.setData(emptyFc);
     map.getSource('mokotow-entry-stops')?.setData(emptyFc);
@@ -620,8 +619,10 @@ function updateMokotowCollapsedBar() {
     } else if (mokotowLastPayload) {
         badge.className = 'gtfs-line-badge hidden';
         badge.textContent = '';
-        const cnt = mokotowLastPayload.summary?.connections_count ?? 0;
-        title.textContent = `Dolny Mokotów: ${cnt} połączeń (r = ${mokotowRadiusM} m)`;
+        const s = mokotowLastPayload.summary || {};
+        title.textContent = s.nearest_stop_label
+            ? `${s.nearest_stop_label} (${s.nearest_stop_dist_m} m)`
+            : 'Brak odjazdów w ciągu godziny';
         sub.textContent = 'Kliknij, aby rozwinąć lub wskaż inny punkt na mapie';
     } else {
         badge.className = 'gtfs-line-badge hidden';
@@ -753,8 +754,8 @@ function renderMokotowConnections(map) {
 
     if (filtered.length === 0) {
         const msg = allConns.length === 0
-            ? `Brak bezpośrednich połączeń na Dolny Mokotów w promieniu ${mokotowRadiusM} m. Zwiększ promień lub kliknij inny punkt.`
-            : `Brak połączeń do węzła ${mokotowSelectedTargetFilter} w tym promieniu.`;
+            ? 'Brak bezpośrednich odjazdów na Dolny Mokotów w najbliższej godzinie z okolicznych przystanków.'
+            : `Brak połączeń do węzła ${mokotowSelectedTargetFilter} w najbliższej godzinie.`;
         listEl.innerHTML = `<div class="gtfs-popup-state">${escapeHtml(msg)}</div>`;
         return;
     }
@@ -835,10 +836,10 @@ async function queryMokotowRadar(map, lat, lon, fitOverview = true) {
     const statusEl = document.getElementById('mokotow-status-text');
     const listEl = document.getElementById('mokotow-connections-list');
     if (statusEl) {
-        statusEl.textContent = `Skanowanie w promieniu ${mokotowRadiusM} m (${lat.toFixed(4)}, ${lon.toFixed(4)})…`;
+        statusEl.textContent = `Szukam najbliższego przystanku (${lat.toFixed(4)}, ${lon.toFixed(4)})…`;
     }
     if (listEl) {
-        listEl.innerHTML = '<div class="gtfs-popup-state">Wyszukiwanie bezpośrednich połączeń na Dolny Mokotów…</div>';
+        listEl.innerHTML = '<div class="gtfs-popup-state">Wyszukiwanie najbliższego bezpośredniego połączenia…</div>';
     }
 
     map.getSource('mokotow-user-point')?.setData({
@@ -854,7 +855,6 @@ async function queryMokotowRadar(map, lat, lon, fitOverview = true) {
         const params = new URLSearchParams({
             lat: lat.toFixed(6),
             lon: lon.toFixed(6),
-            radius_m: String(mokotowRadiusM),
             limit: '25',
         });
         const res = await fetch(`/gtfs/direct-to-mokotow?${params.toString()}`);
@@ -864,11 +864,19 @@ async function queryMokotowRadar(map, lat, lon, fitOverview = true) {
 
         mokotowLastPayload = data;
 
-        // Zasilenie warstw mapy
-        const circleFc = data.search_circle?.geometry
-            ? { type: 'FeatureCollection', features: [data.search_circle] }
-            : { type: 'FeatureCollection', features: [] };
-        map.getSource('mokotow-search-circle')?.setData(circleFc);
+        // Zasilenie warstw mapy (bez koła promienia; przerywana linia od pozycji do najbliższego słupka)
+        const entryFeatures = data.entry_stops?.features || [];
+        const connectorFeatures = (!data.at_destination && entryFeatures.length > 0)
+            ? [{
+                type: 'Feature',
+                geometry: {
+                    type: 'LineString',
+                    coordinates: [[lon, lat], entryFeatures[0].geometry.coordinates],
+                },
+                properties: {},
+            }]
+            : [];
+        map.getSource('mokotow-user-to-stop')?.setData({ type: 'FeatureCollection', features: connectorFeatures });
         map.getSource('mokotow-routes')?.setData(data.routes || { type: 'FeatureCollection', features: [] });
         map.getSource('mokotow-entry-stops')?.setData(data.entry_stops || { type: 'FeatureCollection', features: [] });
         map.getSource('mokotow-target-hubs')?.setData(data.target_hubs || { type: 'FeatureCollection', features: [] });
@@ -882,12 +890,13 @@ async function queryMokotowRadar(map, lat, lon, fitOverview = true) {
                 statusEl.textContent = `Strefa domu (${data.destination_info.nearest_zespol}: ${data.destination_info.distance_m} m)`;
             } else {
                 const s = data.summary || {};
-                statusEl.textContent = `Promień ${mokotowRadiusM} m • ${s.entry_stops_count ?? 0} słupków wejściowych • ${s.routes_count ?? 0} tras bezpośrednich`;
+                statusEl.textContent = s.nearest_stop_label
+                    ? `Najbliższy przystanek: ${s.nearest_stop_label} (${s.nearest_stop_dist_m} m)`
+                    : 'Brak aktywnych połączeń w najbliższej godzinie';
             }
         }
 
         updateMokotowTargetChips(data.summary?.reachable_targets || []);
-        // Automatycznie wyróżnij na mapie najlepsze połączenie (najbliższy słupek + najszybszy odjazd)
         if (!data.at_destination && data.connections && data.connections.length > 0) {
             setMokotowSelectedRoute(map, data.connections[0].route_key);
         }
@@ -899,7 +908,6 @@ async function queryMokotowRadar(map, lat, lon, fitOverview = true) {
             const bounds = new maplibregl.LngLatBounds();
             bounds.extend([lon, lat]);
             if (data.at_destination) {
-                (data.search_circle?.geometry?.coordinates?.[0] || []).forEach(c => bounds.extend(c));
                 (data.target_hubs?.features || [])
                     .filter(f => f.properties?.is_home)
                     .forEach(f => {
@@ -909,14 +917,14 @@ async function queryMokotowRadar(map, lat, lon, fitOverview = true) {
                 (data.target_hubs?.features || []).forEach(f => {
                     if (f.geometry?.coordinates) bounds.extend(f.geometry.coordinates);
                 });
-                (data.entry_stops?.features || []).forEach(f => {
+                entryFeatures.forEach(f => {
                     if (f.geometry?.coordinates) bounds.extend(f.geometry.coordinates);
                 });
             }
             if (!bounds.isEmpty()) {
                 map.fitBounds(bounds, {
                     padding: { top: 80, right: 60, bottom: 260, left: 60 },
-                    maxZoom: data.at_destination ? 15.5 : 14.5,
+                    maxZoom: data.at_destination ? 16 : 14.5,
                     duration: 750,
                 });
             }
@@ -997,30 +1005,22 @@ function closeMokotowRadarMode(map) {
 
 function setupMokotowRadarLayers(map) {
     const emptyFc = { type: 'FeatureCollection', features: [] };
-    map.addSource('mokotow-search-circle', { type: 'geojson', data: emptyFc });
+    map.addSource('mokotow-user-to-stop', { type: 'geojson', data: emptyFc });
     map.addSource('mokotow-user-point', { type: 'geojson', data: emptyFc });
     map.addSource('mokotow-routes', { type: 'geojson', data: emptyFc });
     map.addSource('mokotow-entry-stops', { type: 'geojson', data: emptyFc });
     map.addSource('mokotow-target-hubs', { type: 'geojson', data: emptyFc });
 
-    // Strefa promienia
+    // Przerywana linia wskazująca kierunek do najbliższego przystanku
     map.addLayer({
-        id: 'mokotow-circle-fill',
-        type: 'fill',
-        source: 'mokotow-search-circle',
-        paint: {
-            'fill-color': '#0ea5e9',
-            'fill-opacity': 0.12,
-        },
-    });
-    map.addLayer({
-        id: 'mokotow-circle-outline',
+        id: 'mokotow-user-to-stop-line',
         type: 'line',
-        source: 'mokotow-search-circle',
+        source: 'mokotow-user-to-stop',
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
             'line-color': '#0284c7',
-            'line-width': 2,
-            'line-dasharray': [4, 3],
+            'line-width': 2.5,
+            'line-dasharray': [2, 2.5],
             'line-opacity': 0.85,
         },
     });
@@ -1664,22 +1664,7 @@ function setupMokotowRadarInteractions(map) {
         );
     });
 
-    // Wybór promienia wyszukiwania (300 / 500 / 800 / 1200 m)
-    document.querySelectorAll('#mokotow-radius-group .mokotow-radius-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-            const r = Number(btn.dataset.radius);
-            if (!r) return;
-            mokotowRadiusM = r;
-            document.querySelectorAll('#mokotow-radius-group .mokotow-radius-btn').forEach(b => {
-                b.classList.toggle('active', Number(b.dataset.radius) === r);
-            });
-            if (mokotowUserCoords) {
-                queryMokotowRadar(map, mokotowUserCoords.lat, mokotowUserCoords.lon, false);
-            }
-        });
-    });
-
-    // Filtrowanie listy po jednym z 3 węzłów docelowych
+    // Filtrowanie listy po jednym z 4 węzłów docelowych
     document.querySelectorAll('#mokotow-targets-strip .mokotow-target-chip').forEach(btn => {
         btn.addEventListener('click', () => {
             const target = btn.dataset.target;
