@@ -19,6 +19,9 @@ logger = logging.getLogger(__name__)
 
 WARSAW_TZ = ZoneInfo("Europe/Warsaw")
 HOME_RADIUS_M = 500
+HOME_MULTI_HUB_RADIUS_M = 750
+HOME_MULTI_HUB_MIN_COUNT = 2
+HOME_WIDE_HUB_MIN_COUNT = 3
 HOME_MAX_SEARCH_RADIUS_M = 750
 
 router = APIRouter(prefix="/gtfs", tags=["GTFS Transit Schedule"])
@@ -440,14 +443,16 @@ async def get_direct_to_mokotow(
     lon: float = Query(..., ge=20.6, le=21.5, description="Długość geograficzna (WGS84)"),
     radius_m: int = Query(500, ge=100, le=1500, description="Promień geofencingu w metrach (100-1500)"),
     limit: int = Query(25, ge=1, le=60, description="Maksymalna liczba połączeń w odpowiedzi"),
-    window_min: int = Query(180, ge=15, le=360, description="Okno czasowe odjazdów w minutach"),
+    window_min: int = Query(60, ge=15, le=360, description="Okno czasowe odjazdów w minutach (domyślnie 60)"),
     at_time: Optional[str] = Query(None, pattern=r"^\d{2}:\d{2}$", description="Opcjonalna godzina symulacji HH:MM (Europe/Warsaw)"),
 ):
     """
     Radar bezpośredniego dojazdu na Dolny Mokotów (Warneńska, Tor Stegny, Mangalia, Czarnomorska).
-    1. Dla radius_m <= 750 sprawdza, czy punkt użytkownika leży w promieniu <= 500 m (HOME_RADIUS_M)
-       od któregoś z 4 węzłów docelowych — jeśli tak, zwraca at_destination=True bez wyznaczania tras.
-       Dla radius_m > 750 zawsze buduje trasy niezależnie od bliskości przystanku docelowego.
+    1. Sprawdza warunek „Jesteś w domu” wyłącznie dla zespołów mieszczących się w aktywnym okręgu radius_m:
+       - radius_m <= 500:       min. 1 docelowy zespół w okręgu (<= radius_m),
+       - 500 < radius_m <= 750: min. 1 zespół <= 500 m LUB min. 2 zespoły w okręgu (<= radius_m),
+       - radius_m > 750:        min. 3 docelowe zespoły w okręgu (<= radius_m).
+       Jeśli spełniony, zwraca at_destination=True bez wyznaczania tras.
     2. W przeciwnym razie wyszukuje w gtfs_mokotow_feeder słupki w promieniu radius_m, łączy z
        najbliższymi odjazdami (z obsługą kursów po północy 00:00–04:00 z yesterday >= 86400 oraz
        today >= now_sec) i zwraca trasy, słupki wejściowe, 4 węzły docelowe oraz live_vehicles=[].
@@ -513,15 +518,17 @@ async def get_direct_to_mokotow(
             targets_list,
         )
 
-        # 3. Detekcja „Jesteś w domu”: tylko gdy radius_m <= 750 oraz dystans <= 500 m do jednego z 4 węzłów
-        nearest_home = None
-        if radius_m <= HOME_MAX_SEARCH_RADIUS_M:
-            nearest_home = await conn.fetchrow(
-                """
-                WITH user_pt AS (
-                    SELECT ST_Transform(ST_SetSRID(ST_MakePoint($1, $2), 4326), 2180) AS geom_2180
-                )
-                SELECT
+        # 3. Detekcja „Jesteś w domu” — zawsze wyłącznie wewnątrz aktywnego okręgu radius_m:
+        #    - radius_m <= 500:       min. 1 zespół w okręgu (<= radius_m)
+        #    - 500 < radius_m <= 750: min. 1 zespół <= 500 m LUB min. 2 zespoły w okręgu (<= radius_m)
+        #    - radius_m > 750:        min. 3 zespoły w okręgu (<= radius_m)
+        home_hubs_nearby = await conn.fetch(
+            """
+            WITH user_pt AS (
+                SELECT ST_Transform(ST_SetSRID(ST_MakePoint($1, $2), 4326), 2180) AS geom_2180
+            ),
+            per_zespol AS (
+                SELECT DISTINCT ON (zp.zespol_id)
                     zp.zespol_id,
                     zp.nazwa AS zespol_nazwa,
                     sp.stop_tag,
@@ -532,18 +539,46 @@ async def get_direct_to_mokotow(
                 CROSS JOIN user_pt u
                 WHERE zp.nazwa = ANY($3::text[])
                   AND ST_DWithin(sp.geom_2180, u.geom_2180, $4::double precision)
-                ORDER BY distance_m ASC
-                LIMIT 1;
-                """,
-                lon,
-                lat,
-                targets_list,
-                HOME_RADIUS_M,
+                ORDER BY zp.zespol_id, distance_m ASC
             )
+            SELECT *
+            FROM per_zespol
+            ORDER BY distance_m ASC;
+            """,
+            lon,
+            lat,
+            targets_list,
+            radius_m,
+        )
 
-        if nearest_home is not None:
+        if radius_m <= HOME_RADIUS_M:
+            is_at_home = len(home_hubs_nearby) >= 1
+        elif radius_m <= HOME_MAX_SEARCH_RADIUS_M:
+            is_at_home = bool(
+                home_hubs_nearby
+                and (
+                    int(home_hubs_nearby[0]["distance_m"]) <= HOME_RADIUS_M
+                    or len(home_hubs_nearby) >= HOME_MULTI_HUB_MIN_COUNT
+                )
+            )
+        else:
+            is_at_home = len(home_hubs_nearby) >= HOME_WIDE_HUB_MIN_COUNT
+
+        if is_at_home:
+            nearest_home = home_hubs_nearby[0]
             home_zespol = nearest_home["zespol_nazwa"]
             home_dist_m = int(nearest_home["distance_m"])
+            nearby_names = [r["zespol_nazwa"] for r in home_hubs_nearby]
+            nearby_set = set(nearby_names)
+
+            if radius_m <= HOME_MAX_SEARCH_RADIUS_M and home_dist_m <= HOME_RADIUS_M:
+                home_msg = f"Jesteś już w domu! Do zespołu {home_zespol} masz tylko {home_dist_m} m."
+            else:
+                home_msg = (
+                    f"Jesteś już w domu! W promieniu {radius_m} m masz {len(nearby_names)} zespoły "
+                    f"({', '.join(nearby_names)}; najbliżej: {home_zespol}, {home_dist_m} m)."
+                )
+
             home_hub_features = [
                 {
                     "type": "Feature",
@@ -552,8 +587,8 @@ async def get_direct_to_mokotow(
                     "properties": {
                         "zespol_id": h["zespol_id"],
                         "nazwa": h["nazwa"],
-                        "reachable": h["nazwa"] == home_zespol,
-                        "is_home": h["nazwa"] == home_zespol,
+                        "reachable": h["nazwa"] in nearby_set,
+                        "is_home": h["nazwa"] in nearby_set,
                         "lines": sorted(h["lines"], key=_sort_line_key),
                     },
                 }
@@ -567,8 +602,10 @@ async def get_direct_to_mokotow(
                     "nearest_stop_tag": nearest_home["stop_tag"],
                     "nearest_stop_label": f"{home_zespol} {nearest_home['nr_slupka']}",
                     "distance_m": home_dist_m,
+                    "nearby_zespoly": nearby_names,
                     "home_radius_m": HOME_RADIUS_M,
-                    "message": f"Jesteś już w domu! Do zespołu {home_zespol} masz tylko {home_dist_m} m.",
+                    "home_multi_hub_radius_m": HOME_MULTI_HUB_RADIUS_M,
+                    "message": home_msg,
                 },
                 "query": {
                     "lat": lat,
@@ -582,7 +619,7 @@ async def get_direct_to_mokotow(
                     "entry_stops_count": 0,
                     "routes_count": 0,
                     "connections_count": 0,
-                    "reachable_targets": [home_zespol],
+                    "reachable_targets": nearby_names,
                 },
                 "search_circle": {
                     "type": "Feature",
@@ -715,31 +752,31 @@ async def get_direct_to_mokotow(
                 key = (fr["start_stop_tag"], fr["line"], fr["shape_id"])
                 feeder_by_key.setdefault(key, []).append(fr)
 
-            seen_trips = set()
+            # Zbieramy wszystkie kandydujące odjazdy i grupujemy po konkretnym fizycznym kursie
+            # (line, shape_id + przybliżony czas przyjazdu na pierwszy węzeł docelowy w klastrze <= 120 s),
+            # wybierając z każdego kursu JEDEN słupek najbliższy pozycji użytkownika (min walk_dist_m).
+            raw_candidates = []
             for dr in dep_rows:
                 key = (dr["stop_tag"], dr["line"], dr["shape_id"])
                 matched_targets = feeder_by_key.get(key)
                 if not matched_targets:
                     continue
 
-                trip_dedup = (dr["stop_tag"], dr["line"], dr["shape_id"], dr["departure_sec"] % 86400)
-                if trip_dedup in seen_trips:
-                    continue
-                seen_trips.add(trip_dedup)
-
                 primary = matched_targets[0]
                 also_reaches = [t["target_zespol"] for t in matched_targets[1:]]
                 all_targets = [t["target_zespol"] for t in matched_targets]
 
-                in_min = max(0, int(dr["rel_sec"] // 60))
+                rel_sec = int(dr["rel_sec"])
+                in_min = max(0, rel_sec // 60)
                 travel_sec = int(primary["travel_time_sec"])
                 travel_min = float(primary["travel_time_min"])
+                arr_rel_sec = rel_sec + travel_sec
                 arr_mod = (int(dr["departure_sec"]) + travel_sec) % 86400
                 arr_hh = arr_mod // 3600
                 arr_mm = (arr_mod % 3600) // 60
                 walk_dist_m = int(primary["walk_dist_m"])
 
-                connections.append(
+                raw_candidates.append(
                     {
                         "route_key": f"{primary['start_stop_tag']}|{primary['line']}|{primary['shape_id']}",
                         "start_stop_tag": primary["start_stop_tag"],
@@ -761,18 +798,62 @@ async def get_direct_to_mokotow(
                         "intermediate_stops_count": int(primary["intermediate_stops_count"]),
                         "start_frac": float(primary["start_frac"]),
                         "target_frac": float(primary["target_frac"]),
+                        "_arr_rel_sec": arr_rel_sec,
+                        "_rel_sec": rel_sec,
                     }
                 )
-                if len(connections) >= limit:
-                    break
 
-    # Zbudowanie GeoJSON dla słupków wejściowych oraz przyciętych tras
+            # Grupowanie po konkretnym kursie: dla (line, target_zespol) klastrujemy
+            # zdarzenia z czasem przyjazdu na cel różniącym się o <= 90 s (ten sam pojazd mijający
+            # kolejne słupki w promieniu) i zachowujemy wyłącznie słupek najbliższy użytkownikowi.
+            grouped_by_line = {}
+            for cand in sorted(raw_candidates, key=lambda x: x["_arr_rel_sec"]):
+                vkey = (cand["line"], cand["target_zespol"])
+                clusters = grouped_by_line.setdefault(vkey, [])
+                if clusters and abs(cand["_arr_rel_sec"] - clusters[-1]["_arr_rel_sec"]) <= 90:
+                    best = clusters[-1]
+                    if (cand["walk_dist_m"], cand["_rel_sec"]) < (best["walk_dist_m"], best["_rel_sec"]):
+                        clusters[-1] = cand
+                else:
+                    clusters.append(cand)
+
+            deduped_connections = [
+                c for clusters in grouped_by_line.values() for c in clusters
+            ]
+
+            # Sortowanie: priorytet dla najbliższego słupka i najszybszego odjazdu
+            # (każde 100 m odległości waży 1 pkt równoważny 1 min oczekiwania)
+            deduped_connections.sort(
+                key=lambda c: (
+                    c["in_minutes"] + (c["walk_dist_m"] / 100.0),
+                    c["walk_dist_m"],
+                    c["in_minutes"],
+                    c["travel_time_min"],
+                )
+            )
+
+            for idx_c, c in enumerate(deduped_connections[:limit]):
+                c.pop("_arr_rel_sec", None)
+                c.pop("_rel_sec", None)
+                c["is_recommended"] = idx_c == 0
+                connections.append(c)
+
+    # Na mapie (routes + entry_stops + reachable_targets) wyświetlamy WYŁĄCZNIE linie
+    # i słupki wejściowe mające odjazd w ciągu najbliższej godziny (in_minutes <= 60).
+    active_within_hour_pairs = set()
+    reachable_targets = set()
+    for c in connections:
+        if c["in_minutes"] <= 60:
+            active_within_hour_pairs.add((c["line"], c["shape_id"], c["start_stop_tag"]))
+            for t_name in c.get("targets", [c["target_zespol"]]):
+                reachable_targets.add(t_name)
+
     entry_stops_map = {}
     routes_map = {}
-    reachable_targets = set()
 
     for fr in feeder_rows:
-        reachable_targets.add(fr["target_zespol"])
+        if (fr["line"], fr["shape_id"], fr["start_stop_tag"]) not in active_within_hour_pairs:
+            continue
         stag = fr["start_stop_tag"]
         if stag not in entry_stops_map:
             entry_stops_map[stag] = {

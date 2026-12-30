@@ -45,6 +45,22 @@ let mokotowSelectedRouteKey = null;
 let mokotowSelectedTargetFilter = null;
 let mokotowRequestId = 0;
 
+// Stan śledzenia bieżącej lokalizacji użytkownika (MapLibre GeolocateControl)
+let isTrackingUserLocation = false;
+let trackedUserCoords = null; // { lat, lon }
+let mokotowUsingManualPin = false;
+let mokotowLastLiveSyncAt = 0;
+let mokotowLastLiveCoords = null;
+let geolocateControlRef = null;
+
+function distanceMetersApprox(a, b) {
+    if (!a || !b) return Infinity;
+    const rad = Math.PI / 180;
+    const dLat = (b.lat - a.lat) * 111320;
+    const dLon = (b.lon - a.lon) * 111320 * Math.cos(((a.lat + b.lat) / 2) * rad);
+    return Math.hypot(dLat, dLon);
+}
+
 function transportBadgeClass(transportType) {
     if (transportType === 'tram') return 'tram';
     if (transportType === 'night') return 'night';
@@ -541,6 +557,26 @@ async function openGtfsStopCard(map, feature) {
 // RADAR DOJAZDU: DOLNY MOKOTÓW (WARNEŃSKA / TOR STEGNY / MANGALIA)
 // ==========================================
 
+function setBackgroundLayersDimmed(map, dimmed) {
+    if (!map) return;
+    if (map.getLayer('cycleways-lines')) {
+        map.setPaintProperty('cycleways-lines', 'line-opacity', dimmed ? 0.22 : 0.75);
+    }
+    if (map.getLayer('tram-tracks')) {
+        map.setPaintProperty('tram-tracks', 'line-opacity', dimmed ? 0.24 : 0.95);
+    }
+    if (map.getLayer('tram-tracks-selected')) {
+        map.setPaintProperty('tram-tracks-selected', 'line-opacity', dimmed ? 0.24 : 0.95);
+    }
+    if (map.getLayer('gtfs-stops-circle')) {
+        map.setPaintProperty('gtfs-stops-circle', 'circle-opacity', dimmed ? 0.25 : 0.95);
+        map.setPaintProperty('gtfs-stops-circle', 'circle-stroke-opacity', dimmed ? 0.25 : 1);
+    }
+    if (map.getLayer('gtfs-stops-label')) {
+        map.setPaintProperty('gtfs-stops-label', 'text-opacity', dimmed ? 0.25 : 1);
+    }
+}
+
 function clearMokotowMapLayers(map) {
     const emptyFc = { type: 'FeatureCollection', features: [] };
     map.getSource('mokotow-search-circle')?.setData(emptyFc);
@@ -723,20 +759,18 @@ function renderMokotowConnections(map) {
         return;
     }
 
-    listEl.innerHTML = filtered.map(c => {
+    listEl.innerHTML = filtered.map((c, idx) => {
         const tCls = transportBadgeClass(c.transport_type);
         const isImminent = c.in_minutes <= 2;
         const etaText = c.in_minutes <= 0 ? 'Teraz' : `za ${c.in_minutes} min`;
-        const extraTargets = (c.also_reaches && c.also_reaches.length > 0)
-            ? ` (+ ${c.also_reaches.join(', ')})`
-            : '';
         const isActive = mokotowSelectedRouteKey === c.route_key;
+        const isBest = idx === 0 && !mokotowSelectedTargetFilter && c.is_recommended;
         const rideMin = Math.round(c.travel_time_min);
 
         return `
             <button
                 type="button"
-                class="mokotow-conn-row${isActive ? ' active' : ''}"
+                class="mokotow-conn-row${isActive ? ' active' : ''}${isBest ? ' recommended' : ''}"
                 data-route-key="${escapeHtml(c.route_key)}"
             >
                 <div class="mokotow-conn-left">
@@ -745,16 +779,21 @@ function renderMokotowConnections(map) {
                         <div class="mokotow-conn-route">
                             ${escapeHtml(c.start_label)}
                             <span class="mokotow-conn-arrow">→</span>
-                            ${escapeHtml(c.target_zespol)}${escapeHtml(extraTargets)}
+                            ${escapeHtml(c.target_zespol)}
                         </div>
-                        <div class="mokotow-conn-sub">
-                            ${c.intermediate_stops_count} przyst. pośrednich • przyjazd ~${escapeHtml(c.estimated_arrival_time)}
+                        <div class="mokotow-conn-meta-row">
+                            <span class="mokotow-meta-dist">${c.walk_dist_m} m</span>
+                            <span class="mokotow-meta-sep">•</span>
+                            <span class="mokotow-meta-eta${isImminent ? ' imminent' : ''}">${etaText}</span>
+                            <span class="mokotow-meta-clock">(${escapeHtml(c.planned_time)})</span>
+                            <span class="mokotow-meta-sep">•</span>
+                            <span>${c.intermediate_stops_count} przyst.</span>
                         </div>
                     </div>
                 </div>
                 <div class="mokotow-conn-right">
-                    <div class="gtfs-dep-eta${isImminent ? ' imminent' : ''}">${etaText} (${escapeHtml(c.planned_time)})</div>
-                    <div class="mokotow-conn-ride">Czas jazdy ${rideMin} min</div>
+                    <div class="mokotow-conn-duration">${rideMin} min</div>
+                    <div class="mokotow-conn-arrival">→ ${escapeHtml(c.estimated_arrival_time)}</div>
                 </div>
             </button>
         `;
@@ -848,6 +887,10 @@ async function queryMokotowRadar(map, lat, lon, fitOverview = true) {
         }
 
         updateMokotowTargetChips(data.summary?.reachable_targets || []);
+        // Automatycznie wyróżnij na mapie najlepsze połączenie (najbliższy słupek + najszybszy odjazd)
+        if (!data.at_destination && data.connections && data.connections.length > 0) {
+            setMokotowSelectedRoute(map, data.connections[0].route_key);
+        }
         renderMokotowConnections(map);
         updateMokotowCollapsedBar();
         expandMokotowSheet();
@@ -902,18 +945,32 @@ function openMokotowRadarMode(map) {
         sheet.setAttribute('aria-hidden', 'false');
     }
     document.body.classList.add('gtfs-sheet-open');
+    setBackgroundLayersDimmed(map, true);
     map.getCanvas().style.cursor = 'crosshair';
 
-    if (mokotowUserCoords) {
+    // Jeśli śledzenie lokalizacji jest włączone, od razu ustaw promień od bieżącej pozycji i szukaj tras
+    if (isTrackingUserLocation && trackedUserCoords) {
+        mokotowUsingManualPin = false;
+        mokotowLastLiveCoords = { ...trackedUserCoords };
+        mokotowLastLiveSyncAt = Date.now();
+        queryMokotowRadar(map, trackedUserCoords.lat, trackedUserCoords.lon, true);
+    } else if (isTrackingUserLocation) {
+        mokotowUsingManualPin = false;
+        const statusEl = document.getElementById('mokotow-status-text');
+        if (statusEl) statusEl.textContent = 'Oczekiwanie na bieżącą pozycję GPS…';
+    } else if (mokotowUserCoords) {
         queryMokotowRadar(map, mokotowUserCoords.lat, mokotowUserCoords.lon, false);
     }
 }
 
 function closeMokotowRadarMode(map) {
     mokotowRadarActive = false;
+    mokotowUsingManualPin = false;
     mokotowSelectedRouteKey = null;
     mokotowSelectedTargetFilter = null;
     mokotowLastPayload = null;
+    mokotowLastLiveCoords = null;
+    mokotowLastLiveSyncAt = 0;
     mokotowRequestId++;
 
     const btn = document.getElementById('btn-mokotow-radar');
@@ -926,6 +983,7 @@ function closeMokotowRadarMode(map) {
         sheet.setAttribute('aria-hidden', 'true');
     }
     document.body.classList.remove('gtfs-sheet-open');
+    setBackgroundLayersDimmed(map, false);
     map.getCanvas().style.cursor = '';
 
     clearMokotowMapLayers(map);
@@ -967,7 +1025,7 @@ function setupMokotowRadarLayers(map) {
         },
     });
 
-    // Graf przyciętych bezpośrednich tras na Dolny Mokotów
+    // Graf przyciętych bezpośrednich tras na Dolny Mokotów (delikatniejsze tło dla podświetlonej nitki #1)
     map.addLayer({
         id: 'mokotow-routes-casing',
         type: 'line',
@@ -975,8 +1033,8 @@ function setupMokotowRadarLayers(map) {
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
             'line-color': '#ffffff',
-            'line-width': 6.5,
-            'line-opacity': 0.82,
+            'line-width': 5.5,
+            'line-opacity': 0.5,
         },
     });
     map.addLayer({
@@ -992,8 +1050,8 @@ function setupMokotowRadarLayers(map) {
                 'night', '#1e3a8a',
                 '#059669'
             ],
-            'line-width': 3.5,
-            'line-opacity': 0.78,
+            'line-width': 3.0,
+            'line-opacity': 0.42,
         },
     });
 
@@ -1356,9 +1414,10 @@ function setupLayers(map) {
     // E. Warstwy radaru dojazdu na Dolny Mokotów
     setupMokotowRadarLayers(map);
 
-    // Kliknięcie dowolnego punktu mapy w trybie radaru -> symulacja pozycji użytkownika
+    // Kliknięcie dowolnego punktu mapy w trybie radaru -> ręczna symulacja pozycji użytkownika
     map.on('click', (e) => {
         if (!mokotowRadarActive) return;
+        mokotowUsingManualPin = true;
         queryMokotowRadar(map, e.lngLat.lat, e.lngLat.lng, true);
     });
 
@@ -1562,18 +1621,40 @@ function setupMokotowRadarInteractions(map) {
         }
     }, { passive: true });
 
-    // Geolokalizacja przeglądarki
+    // Geolokalizacja przeglądarki / powrót do bieżącej pozycji GPS
     geoBtn?.addEventListener('click', () => {
         const statusEl = document.getElementById('mokotow-status-text');
+        mokotowUsingManualPin = false;
+
+        if (isTrackingUserLocation && trackedUserCoords) {
+            mokotowLastLiveCoords = { ...trackedUserCoords };
+            mokotowLastLiveSyncAt = Date.now();
+            queryMokotowRadar(map, trackedUserCoords.lat, trackedUserCoords.lon, true);
+            return;
+        }
+
         if (!navigator.geolocation) {
             if (statusEl) statusEl.textContent = 'Przeglądarka nie obsługuje geolokalizacji — kliknij punkt na mapie.';
             return;
         }
         if (statusEl) statusEl.textContent = 'Pobieranie Twojej lokalizacji GPS…';
+
+        // Jeśli kontrolka śledzenia MapLibre nie jest aktywna, włącz ją równolegle
+        if (geolocateControlRef && !isTrackingUserLocation) {
+            try {
+                geolocateControlRef.trigger();
+            } catch {
+                // fallback poniżej przez navigator.geolocation
+            }
+        }
+
         navigator.geolocation.getCurrentPosition(
             (pos) => {
-                const { latitude, longitude } = pos.coords;
-                queryMokotowRadar(map, latitude, longitude, true);
+                const coords = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+                trackedUserCoords = coords;
+                mokotowLastLiveCoords = { ...coords };
+                mokotowLastLiveSyncAt = Date.now();
+                queryMokotowRadar(map, coords.lat, coords.lon, true);
             },
             (err) => {
                 console.warn('[MOKOTOW] Błąd geolokalizacji:', err);
@@ -1620,11 +1701,50 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     map.addControl(new maplibregl.NavigationControl(), 'top-right');
-    map.addControl(new maplibregl.GeolocateControl({
+    const geolocateControl = new maplibregl.GeolocateControl({
         positionOptions: { enableHighAccuracy: true },
         trackUserLocation: true,
         showUserLocation: true
-    }), 'top-right');
+    });
+    geolocateControlRef = geolocateControl;
+    map.addControl(geolocateControl, 'top-right');
+
+    geolocateControl.on('trackuserlocationstart', () => {
+        isTrackingUserLocation = true;
+        mokotowUsingManualPin = false;
+        if (mokotowRadarActive && trackedUserCoords) {
+            mokotowLastLiveCoords = { ...trackedUserCoords };
+            mokotowLastLiveSyncAt = Date.now();
+            queryMokotowRadar(map, trackedUserCoords.lat, trackedUserCoords.lon, true);
+        }
+    });
+
+    geolocateControl.on('trackuserlocationend', () => {
+        isTrackingUserLocation = false;
+    });
+
+    geolocateControl.on('error', () => {
+        isTrackingUserLocation = false;
+    });
+
+    geolocateControl.on('geolocate', (e) => {
+        if (!e?.coords) return;
+        const coords = { lat: e.coords.latitude, lon: e.coords.longitude };
+        trackedUserCoords = coords;
+
+        if (!mokotowRadarActive || mokotowUsingManualPin) return;
+
+        const now = Date.now();
+        const isFirstLiveFix = mokotowLastLiveCoords === null;
+        const movedEnough = distanceMetersApprox(mokotowLastLiveCoords, coords) >= 35;
+        const staleEnough = (now - mokotowLastLiveSyncAt) >= 30000;
+
+        if (isFirstLiveFix || movedEnough || staleEnough) {
+            mokotowLastLiveCoords = { ...coords };
+            mokotowLastLiveSyncAt = now;
+            queryMokotowRadar(map, coords.lat, coords.lon, isFirstLiveFix);
+        }
+    });
 
     const toggleMobile = () => {
         const legend = document.getElementById('legend');

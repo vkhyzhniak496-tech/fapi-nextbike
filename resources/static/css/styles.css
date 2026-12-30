@@ -1282,15 +1282,19 @@ body {
     background: #f8fafc;
 }
 
+.mokotow-conn-row.recommended {
+    background: #f0fdf4;
+}
+
 .mokotow-conn-row.active {
     background: #ecfdf5;
-    box-shadow: inset 3px 0 0 #059669;
+    box-shadow: inset 3.5px 0 0 #059669;
 }
 
 .mokotow-conn-left {
     display: flex;
-    align-items: flex-start;
-    gap: 9px;
+    align-items: center;
+    gap: 10px;
     min-width: 0;
     flex: 1;
 }
@@ -1301,11 +1305,13 @@ body {
 }
 
 .mokotow-conn-route {
-    font-size: 12.5px;
+    font-size: 13px;
     font-weight: 700;
     color: #0f172a;
-    line-height: 1.3;
-    word-break: break-word;
+    line-height: 1.25;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .mokotow-conn-arrow {
@@ -1313,20 +1319,64 @@ body {
     margin: 0 4px;
 }
 
-.mokotow-conn-sub {
-    font-size: 11px;
+.mokotow-conn-meta-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    font-size: 11.5px;
     color: #64748b;
-    margin-top: 2px;
+    margin-top: 3px;
+}
+
+.mokotow-meta-dist {
+    font-weight: 700;
+    color: #334155;
+}
+
+.mokotow-meta-eta {
+    font-weight: 700;
+    color: #0f172a;
+}
+
+.mokotow-meta-eta.imminent {
+    color: #059669;
+}
+
+.mokotow-meta-eta.imminent::before {
+    content: "";
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #10b981;
+    margin-right: 4px;
+    vertical-align: middle;
+}
+
+.mokotow-meta-clock {
+    color: #64748b;
+}
+
+.mokotow-meta-sep {
+    color: #cbd5e1;
 }
 
 .mokotow-conn-right {
     text-align: right;
     flex-shrink: 0;
     white-space: nowrap;
+    padding-left: 6px;
 }
 
-.mokotow-conn-ride {
-    font-size: 11px;
+.mokotow-conn-duration {
+    font-size: 13.5px;
+    font-weight: 800;
+    color: #0f172a;
+}
+
+.mokotow-conn-arrival {
+    font-size: 11.5px;
     font-weight: 600;
     color: #047857;
     margin-top: 2px;
