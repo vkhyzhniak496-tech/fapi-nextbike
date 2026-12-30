@@ -28,9 +28,12 @@ GTFS_RAW_DIR = BASE_DIR / "data" / "gtfs_raw"
 GTFS_ZIP_PATH = GTFS_RAW_DIR / "warsaw.zip"
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema_gtfs.sql"
 
-TARGET_BUS_LINES = frozenset({"107", "116", "148", "166", "172", "189", "402", "503"})
+TARGET_BUS_LINES = frozenset({
+    "107", "108", "116", "148", "163", "166", "172",
+    "185", "187", "189", "402", "503", "519",
+})
 TARGET_NIGHT_LINES = frozenset({"N03", "N31", "N33", "N37", "N50", "N81", "N83"})
-MOKOTOW_TARGET_ZESPOLY = ("Warneńska", "Tor Stegny", "Mangalia", "Czarnomorska")
+MOKOTOW_TARGET_ZESPOLY = ("Warneńska", "Tor Stegny", "Mangalia", "Czarnomorska", "Stegny")
 REQUIRED_GTFS_FILES = (
     "routes.txt",
     "stops.txt",
@@ -551,7 +554,9 @@ async def rebuild_mokotow_feeder(
 ) -> int:
     """
     Idempotentnie przebudowuje podgraf gtfs_mokotow_feeder (EPSG:2180) dla
-    docelowych zespołów Warneńska, Tor Stegny oraz Mangalia.
+    5 docelowych zespołów: Warneńska, Tor Stegny, Mangalia, Czarnomorska i Stegny.
+    Dla każdej pary (słupek startowy, linia, wariant) zachowuje wyłącznie trasę
+    do PIERWSZEGO napotkanego na trasie przystanku z tych 5 zespołów (target_seq ASC).
     Wylicza travel_time_min, intermediate_stops_count, start_frac..target_frac
     oraz przycięty odcinek segment_geom_2180 (ST_LineSubstring po ST_LineLocatePoint).
     """
@@ -574,7 +579,7 @@ async def rebuild_mokotow_feeder(
         ORDER BY lp.line, lp.shape_id, zp.nazwa, lp.stop_sequence ASC
     ),
     pairs AS (
-        SELECT
+        SELECT DISTINCT ON (lp_s.stop_tag, wt.line, wt.shape_id)
             lp_s.stop_tag AS start_stop_tag,
             sp_s.zespol_id AS start_zespol_id,
             zp_s.nazwa AS start_zespol_nazwa,
@@ -607,7 +612,8 @@ async def rebuild_mokotow_feeder(
          AND lp_s.stop_sequence < t.target_seq
         JOIN ztm_slupek_peronowy sp_s ON sp_s.stop_tag = lp_s.stop_tag
         JOIN ztm_zespol_przystankowy zp_s ON zp_s.zespol_id = sp_s.zespol_id
-        WHERE sp_s.zespol_id <> t.target_zespol_id
+        WHERE NOT (zp_s.nazwa = ANY($1::text[]))
+        ORDER BY lp_s.stop_tag, wt.line, wt.shape_id, t.target_seq ASC, lp_s.stop_sequence DESC
     ),
     resolved AS (
         SELECT

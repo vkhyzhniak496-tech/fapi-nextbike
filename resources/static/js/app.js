@@ -620,9 +620,14 @@ function updateMokotowCollapsedBar() {
         badge.className = 'gtfs-line-badge hidden';
         badge.textContent = '';
         const s = mokotowLastPayload.summary || {};
-        title.textContent = s.nearest_stop_label
-            ? `${s.nearest_stop_label} (${s.nearest_stop_dist_m} m)`
-            : 'Brak odjazdów w ciągu godziny';
+        const selStops = s.selected_stops || [];
+        if (selStops.length >= 2) {
+            title.textContent = `${selStops[0].stop_label} + ${selStops[1].stop_label} (${s.departures_per_hour || 0}/h)`;
+        } else {
+            title.textContent = s.nearest_stop_label
+                ? `${s.nearest_stop_label} (${s.nearest_stop_dist_m} m • ${s.departures_per_hour || 0}/h)`
+                : 'Brak odjazdów w ciągu godziny';
+        }
         sub.textContent = 'Kliknij, aby rozwinąć lub wskaż inny punkt na mapie';
     } else {
         badge.className = 'gtfs-line-badge hidden';
@@ -754,7 +759,7 @@ function renderMokotowConnections(map) {
 
     if (filtered.length === 0) {
         const msg = allConns.length === 0
-            ? 'Brak bezpośrednich odjazdów na Dolny Mokotów w najbliższej godzinie z okolicznych przystanków.'
+            ? 'Brak bezpośrednich odjazdów na Dolny Mokotów w promieniu 1,5 km w najbliższej godzinie.'
             : `Brak połączeń do węzła ${mokotowSelectedTargetFilter} w najbliższej godzinie.`;
         listEl.innerHTML = `<div class="gtfs-popup-state">${escapeHtml(msg)}</div>`;
         return;
@@ -855,7 +860,7 @@ async function queryMokotowRadar(map, lat, lon, fitOverview = true) {
         const params = new URLSearchParams({
             lat: lat.toFixed(6),
             lon: lon.toFixed(6),
-            limit: '25',
+            limit: '30',
         });
         const res = await fetch(`/gtfs/direct-to-mokotow?${params.toString()}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -864,18 +869,25 @@ async function queryMokotowRadar(map, lat, lon, fitOverview = true) {
 
         mokotowLastPayload = data;
 
-        // Zasilenie warstw mapy (bez koła promienia; przerywana linia od pozycji do najbliższego słupka)
+        // Zasilenie warstw mapy (przerywane linie od pozycji do najbliższego słupka każdego wybranego zespołu)
         const entryFeatures = data.entry_stops?.features || [];
-        const connectorFeatures = (!data.at_destination && entryFeatures.length > 0)
-            ? [{
-                type: 'Feature',
-                geometry: {
-                    type: 'LineString',
-                    coordinates: [[lon, lat], entryFeatures[0].geometry.coordinates],
-                },
-                properties: {},
-            }]
-            : [];
+        const connectorFeatures = [];
+        if (!data.at_destination && entryFeatures.length > 0) {
+            const seenZespoly = new Set();
+            for (const f of entryFeatures) {
+                const zid = f.properties?.zespol_id || f.properties?.stop_tag;
+                if (seenZespoly.has(zid)) continue;
+                seenZespoly.add(zid);
+                connectorFeatures.push({
+                    type: 'Feature',
+                    geometry: {
+                        type: 'LineString',
+                        coordinates: [[lon, lat], f.geometry.coordinates],
+                    },
+                    properties: { zespol_id: zid },
+                });
+            }
+        }
         map.getSource('mokotow-user-to-stop')?.setData({ type: 'FeatureCollection', features: connectorFeatures });
         map.getSource('mokotow-routes')?.setData(data.routes || { type: 'FeatureCollection', features: [] });
         map.getSource('mokotow-entry-stops')?.setData(data.entry_stops || { type: 'FeatureCollection', features: [] });
@@ -890,9 +902,20 @@ async function queryMokotowRadar(map, lat, lon, fitOverview = true) {
                 statusEl.textContent = `Strefa domu (${data.destination_info.nearest_zespol}: ${data.destination_info.distance_m} m)`;
             } else {
                 const s = data.summary || {};
-                statusEl.textContent = s.nearest_stop_label
-                    ? `Najbliższy przystanek: ${s.nearest_stop_label} (${s.nearest_stop_dist_m} m)`
-                    : 'Brak aktywnych połączeń w najbliższej godzinie';
+                const selStops = s.selected_stops || [];
+                if (selStops.length >= 2) {
+                    const parts = selStops.map(st => `${st.stop_label} (${st.dist_m} m • ${st.departures_per_hour}/h)`);
+                    statusEl.textContent = `2 korytarze: ${parts.join(' + ')}`;
+                } else if (s.nearest_stop_label) {
+                    const freq = s.departures_per_hour || 0;
+                    const freqTxt = freq === 1 ? '1 kurs/h' : (freq >= 2 && freq <= 4 ? `${freq} kursy/h` : `${freq} kursów/h`);
+                    const skipped = s.closer_stop_skipped;
+                    statusEl.textContent = skipped
+                        ? `${s.nearest_stop_label} (${s.nearest_stop_dist_m} m • ${freqTxt}) — częstsze kursy niż ${skipped.zespol_nazwa} (${skipped.dist_m} m • ${skipped.departures_per_hour}/h)`
+                        : `Przystanek: ${s.nearest_stop_label} (${s.nearest_stop_dist_m} m • ${freqTxt})`;
+                } else {
+                    statusEl.textContent = 'Brak aktywnych połączeń w promieniu 1,5 km';
+                }
             }
         }
 
@@ -1125,7 +1148,7 @@ function setupMokotowRadarLayers(map) {
         },
     });
 
-    // 4 docelowe węzły: Warneńska, Tor Stegny, Mangalia, Czarnomorska
+    // 5 docelowych węzłów: Warneńska, Tor Stegny, Mangalia, Czarnomorska, Stegny
     map.addLayer({
         id: 'mokotow-target-hubs-halo',
         type: 'circle',

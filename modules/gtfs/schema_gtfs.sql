@@ -234,11 +234,11 @@ COMMENT ON TABLE gtfs_stop_departures IS
 
 
 -- -----------------------------------------------------------------------------
--- 6. Podgraf dojazdowy na Dolny Mokotów (Warneńska, Tor Stegny, Mangalia, Czarnomorska)
+-- 6. Podgraf dojazdowy na Dolny Mokotów (Warneńska, Tor Stegny, Mangalia, Czarnomorska, Stegny)
 --    Przechowuje wyłącznie warianty (line, shape_id) i słupki poprzedzające
---    (start_seq < target_seq) bezpośredni dojazd do jednego z 4 węzłów docelowych
---    wraz z przyciętą geometrią segment_geom_2180 (ST_LineSubstring) oraz
---    ułamkami start_frac..target_frac gotowymi pod rzutowanie telemetrii GPS.
+--    (start_seq < target_seq) bezpośredni dojazd do PIERWSZEGO napotkanego
+--    z 5 węzłów docelowych wraz z przyciętą geometrią segment_geom_2180
+--    (ST_LineSubstring) oraz ułamkami start_frac..target_frac gotowymi pod GPS.
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS gtfs_mokotow_feeder (
     start_stop_tag            TEXT NOT NULL
@@ -253,7 +253,7 @@ CREATE TABLE IF NOT EXISTS gtfs_mokotow_feeder (
                                   ON UPDATE CASCADE
                                   ON DELETE CASCADE,
     target_zespol_id          TEXT NOT NULL,
-    target_zespol             TEXT NOT NULL CHECK (target_zespol IN ('Warneńska', 'Tor Stegny', 'Mangalia', 'Czarnomorska')),
+    target_zespol             TEXT NOT NULL CHECK (target_zespol IN ('Warneńska', 'Tor Stegny', 'Mangalia', 'Czarnomorska', 'Stegny')),
     line                      TEXT NOT NULL,
     transport_type            TEXT NOT NULL CHECK (transport_type IN ('tram', 'bus', 'night')),
     shape_id                  TEXT NOT NULL,
@@ -281,7 +281,7 @@ ALTER TABLE gtfs_mokotow_feeder
     DROP CONSTRAINT IF EXISTS gtfs_mokotow_feeder_transport_type_check;
 ALTER TABLE gtfs_mokotow_feeder
     ADD CONSTRAINT gtfs_mokotow_feeder_target_zespol_check
-        CHECK (target_zespol IN ('Warneńska', 'Tor Stegny', 'Mangalia', 'Czarnomorska')),
+        CHECK (target_zespol IN ('Warneńska', 'Tor Stegny', 'Mangalia', 'Czarnomorska', 'Stegny')),
     ADD CONSTRAINT gtfs_mokotow_feeder_transport_type_check
         CHECK (transport_type IN ('tram', 'bus', 'night'));
 
@@ -295,4 +295,4 @@ CREATE INDEX IF NOT EXISTS idx_gtfs_mokotow_feeder_lookup
     ON gtfs_mokotow_feeder USING btree (start_stop_tag, line, shape_id);
 
 COMMENT ON TABLE gtfs_mokotow_feeder IS
-    'Podgraf bezpośrednich dojazdów na Dolny Mokotów (Warneńska, Tor Stegny, Mangalia, Czarnomorska) w EPSG:2180.';
+    'Podgraf bezpośrednich dojazdów na Dolny Mokotów (Warneńska, Tor Stegny, Mangalia, Czarnomorska, Stegny) w EPSG:2180 (pierwszy napotkany przystanek docelowy).';
